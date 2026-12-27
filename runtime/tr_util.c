@@ -313,6 +313,34 @@ handle_uname(uint64_t buf_ptr)
 	return 0;
 }
 
+struct shared_mmap_entry {
+	int		in_use;
+	int		fd;
+	uint64_t	addr;
+	uint64_t	len;
+	uint64_t	prot;
+	uint64_t	dflags;
+	uint64_t	off;
+};
+
+#define SHARED_MMAP_MAX 64
+static struct shared_mmap_entry g_shared_mmaps[SHARED_MMAP_MAX];
+static volatile int g_shm_lock = 0;
+static int g_shm_count = 0;
+
+static void
+shm_lock(void)
+{
+	while (__atomic_test_and_set(&g_shm_lock, __ATOMIC_ACQUIRE))
+		;
+}
+
+static void
+shm_unlock(void)
+{
+	__atomic_clear(&g_shm_lock, __ATOMIC_RELEASE);
+}
+
 int64_t
 handle_mmap(uint64_t addr, uint64_t len, uint64_t prot, uint64_t lflags,
     int64_t fd, uint64_t off)
@@ -335,7 +363,142 @@ handle_mmap(uint64_t addr, uint64_t len, uint64_t prot, uint64_t lflags,
 
 	int64_t r = dfly_syscall7(DFLY_SYS_mmap, addr, len, prot, dflags,
 	    (uint64_t)fd, 0, off);
+	if (r >= 0 && (lflags & L_MAP_SHARED) && !(lflags & L_MAP_ANONYMOUS) &&
+	    fd >= 0) {
+		uint64_t pg_len = (len + 4095ULL) & ~4095ULL;
+		shm_lock();
+		for (int i = 0; i < SHARED_MMAP_MAX; i++) {
+			if (!g_shared_mmaps[i].in_use) {
+				g_shared_mmaps[i].in_use = 1;
+				g_shared_mmaps[i].fd = (int)fd;
+				g_shared_mmaps[i].addr = (uint64_t)r;
+				g_shared_mmaps[i].len = pg_len;
+				g_shared_mmaps[i].prot = prot;
+				g_shared_mmaps[i].dflags = dflags & ~(uint64_t)DFLY_MAP_FIXED;
+				g_shared_mmaps[i].off = off;
+				__atomic_add_fetch(&g_shm_count, 1, __ATOMIC_RELEASE);
+				break;
+			}
+		}
+		shm_unlock();
+	}
 	return bsd_neg_to_linux(r);
+}
+
+int64_t
+handle_munmap(uint64_t addr, uint64_t len)
+{
+	int64_t r = bsd_neg_to_linux(dfly_syscall2(DFLY_SYS_munmap, addr, len));
+	if (r == 0 && __atomic_load_n(&g_shm_count, __ATOMIC_ACQUIRE) > 0) {
+		shm_lock();
+		for (int i = 0; i < SHARED_MMAP_MAX; i++) {
+			if (g_shared_mmaps[i].in_use &&
+			    g_shared_mmaps[i].addr == addr) {
+				g_shared_mmaps[i].in_use = 0;
+				__atomic_sub_fetch(&g_shm_count, 1, __ATOMIC_RELEASE);
+			}
+		}
+		shm_unlock();
+	}
+	return r;
+}
+
+void
+tr_mmap_on_close(int fd)
+{
+	if (fd < 0 || __atomic_load_n(&g_shm_count, __ATOMIC_ACQUIRE) == 0)
+		return;
+	shm_lock();
+	for (int i = 0; i < SHARED_MMAP_MAX; i++) {
+		if (g_shared_mmaps[i].in_use && g_shared_mmaps[i].fd == fd)
+			g_shared_mmaps[i].fd = -1;
+	}
+	shm_unlock();
+}
+
+int64_t
+handle_mremap(uint64_t old_addr, uint64_t old_size, uint64_t new_size,
+    uint64_t flags)
+{
+	if ((old_addr & 4095ULL) != 0 || new_size == 0 ||
+	    (flags & ~(uint64_t)(L_MREMAP_MAYMOVE | L_MREMAP_FIXED |
+	    L_MREMAP_DONTUNMAP)) != 0)
+		return -L_EINVAL;
+
+	uint64_t old_pg = (old_size + 4095ULL) & ~4095ULL;
+	uint64_t new_pg = (new_size + 4095ULL) & ~4095ULL;
+
+	/* Shrink in place. */
+	if (!(flags & L_MREMAP_FIXED) && new_size <= old_size) {
+		if (old_pg > new_pg) {
+			dfly_syscall2(DFLY_SYS_munmap,
+			    old_addr + new_pg, old_pg - new_pg);
+		}
+		if (__atomic_load_n(&g_shm_count, __ATOMIC_ACQUIRE) > 0) {
+			shm_lock();
+			for (int i = 0; i < SHARED_MMAP_MAX; i++) {
+				if (g_shared_mmaps[i].in_use &&
+				    g_shared_mmaps[i].addr == old_addr) {
+					g_shared_mmaps[i].len = new_pg;
+					break;
+				}
+			}
+			shm_unlock();
+		}
+		return (int64_t)old_addr;
+	}
+
+	if (flags & L_MREMAP_FIXED)
+		return -L_ENOSYS;
+	if (!(flags & L_MREMAP_MAYMOVE))
+		return -L_ENOMEM;
+
+	/* Grow a tracked file-backed MAP_SHARED mapping by remapping its fd. */
+	if (__atomic_load_n(&g_shm_count, __ATOMIC_ACQUIRE) > 0) {
+		int found = 0;
+		struct shared_mmap_entry ent;
+		k_bzero(&ent, sizeof(ent));
+		shm_lock();
+		for (int i = 0; i < SHARED_MMAP_MAX; i++) {
+			if (g_shared_mmaps[i].in_use &&
+			    g_shared_mmaps[i].addr == old_addr) {
+				ent = g_shared_mmaps[i];
+				found = 1;
+				break;
+			}
+		}
+		shm_unlock();
+		if (found) {
+			if (ent.fd < 0)
+				return -L_ENOMEM;
+			int64_t nr = dfly_syscall7(DFLY_SYS_mmap, 0, new_pg,
+			    ent.prot, ent.dflags, (uint64_t)ent.fd, 0, ent.off);
+			if (nr < 0)
+				return -L_ENOMEM;
+			dfly_syscall2(DFLY_SYS_munmap, old_addr, old_pg);
+			shm_lock();
+			for (int i = 0; i < SHARED_MMAP_MAX; i++) {
+				if (g_shared_mmaps[i].in_use &&
+				    g_shared_mmaps[i].addr == old_addr) {
+					g_shared_mmaps[i].addr = (uint64_t)nr;
+					g_shared_mmaps[i].len = new_pg;
+					break;
+				}
+			}
+			shm_unlock();
+			return nr;
+		}
+	}
+
+	/* Grow an anonymous or MAP_PRIVATE mapping via mmap + memcpy + munmap. */
+	int64_t nr = dfly_syscall7(DFLY_SYS_mmap, 0, new_pg, 0x3 /* RW */,
+	    DFLY_MAP_PRIVATE | DFLY_MAP_ANON, (uint64_t)-1, 0, 0);
+	if (nr < 0)
+		return bsd_neg_to_linux(nr);
+	k_memcpy((void *)(uintptr_t)nr, (const void *)(uintptr_t)old_addr,
+	    (size_t)old_size);
+	dfly_syscall2(DFLY_SYS_munmap, old_addr, old_pg);
+	return nr;
 }
 
 int64_t
@@ -547,4 +710,5 @@ void
 tr_brk_reset_lock(void)
 {
 	g_brk_lock = 0;
+	g_shm_lock = 0;
 }

@@ -101,13 +101,19 @@
 #define L_SYS_setreuid		113
 #define L_SYS_setregid		114
 #define L_SYS_getgroups		115
+#define L_SYS_setgroups		116
 #define L_SYS_setresuid		117
+#define L_SYS_getresuid		118
 #define L_SYS_setresgid		119
+#define L_SYS_getresgid		120
 #define L_SYS_getpgid		121
 #define L_SYS_getppid		110
 #define L_SYS_getpgrp		111
 #define L_SYS_getsid		124
+#define L_SYS_capget		125
+#define L_SYS_capset		126
 #define L_SYS_sigaltstack	131
+#define L_SYS_mknod		133
 #define L_SYS_statfs		137
 #define L_SYS_fstatfs		138
 #define L_SYS_sched_getparam	143
@@ -115,6 +121,8 @@
 #define L_SYS_prctl		157
 #define L_SYS_arch_prctl	158
 #define L_SYS_setrlimit		160
+#define L_SYS_chroot		161
+#define L_SYS_sync		162
 #define L_SYS_gettid		186
 #define L_SYS_tkill		200
 #define L_SYS_time		201
@@ -135,6 +143,7 @@
 #define L_SYS_waitid		247
 #define L_SYS_openat		257
 #define L_SYS_mkdirat		258
+#define L_SYS_mknodat		259
 #define L_SYS_fchownat		260
 #define L_SYS_newfstatat	262
 #define L_SYS_unlinkat		263
@@ -150,6 +159,7 @@
 #define L_SYS_inotify_add_watch	254
 #define L_SYS_inotify_rm_watch	255
 #define L_SYS_set_robust_list	273
+#define L_SYS_sync_file_range	277
 #define L_SYS_utimensat		280
 #define L_SYS_epoll_pwait	281
 #define L_SYS_signalfd		282
@@ -169,6 +179,7 @@
 #define L_SYS_pwritev		296
 #define L_SYS_prlimit64		302
 #define L_SYS_sendmmsg		307
+#define L_SYS_syncfs		306
 #define L_SYS_getcpu		309
 #define L_SYS_renameat2		316
 #define L_SYS_getrandom		318
@@ -249,6 +260,7 @@ _Static_assert(sizeof(struct linux_iovec) == 16, "linux_iovec size");
 #define L_AT_SYMLINK_NOFOLLOW	0x0100
 #define L_AT_EACCESS		0x0200
 #define L_AT_REMOVEDIR		0x0200
+#define L_AT_SYMLINK_FOLLOW	0x0400
 #define L_AT_EMPTY_PATH		0x1000
 
 #define L_UTIME_NOW		0x3fffffffLL

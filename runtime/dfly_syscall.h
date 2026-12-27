@@ -70,10 +70,14 @@
 #define DFLY_SYS_unlink		10
 #define DFLY_SYS_chdir		12
 #define DFLY_SYS_fchdir		13
+#define DFLY_SYS_mknod		14
 #define DFLY_SYS_chmod		15
 #define DFLY_SYS_chown		16
+#define DFLY_SYS_sync		36
 #define DFLY_SYS_symlink	57
 #define DFLY_SYS_umask		60
+#define DFLY_SYS_chroot		61
+#define DFLY_SYS_setgroups	80
 #define DFLY_SYS_fsync		95
 #define DFLY_SYS_fchown		123
 #define DFLY_SYS_fchmod		124
@@ -92,12 +96,15 @@
 #define DFLY_SYS_unlinkat	508
 #define DFLY_SYS_renameat	523
 #define DFLY_SYS_mkdirat	524
+#define DFLY_SYS_mknodat	526
 #define DFLY_SYS_symlinkat	528
 #define DFLY_SYS_linkat		531
 #define DFLY_SYS_utimensat	539
 #define DFLY_SYS_futimens	540
 #define DFLY_SYS_posix_fallocate 553
 #define DFLY_SYS_fdatasync	554
+#define DFLY_SYS_getresuid	360
+#define DFLY_SYS_getresgid	361
 #define DFLY_SYS_recvmsg	27
 #define DFLY_SYS_sendmsg	28
 #define DFLY_SYS_recvfrom	29
@@ -182,6 +189,7 @@
 #define DFLY_AT_SYMLINK_NOFOLLOW 1
 #define DFLY_AT_REMOVEDIR	2
 #define DFLY_AT_EACCESS		4
+#define DFLY_AT_SYMLINK_FOLLOW	8
 
 #define DFLY_F_DUPFD		0
 #define DFLY_F_GETFD		1

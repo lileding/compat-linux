@@ -54,6 +54,10 @@ void tr_brk_reset_lock(void);
 int64_t handle_uname(uint64_t buf_ptr);
 int64_t handle_mmap(uint64_t addr, uint64_t len, uint64_t prot,
     uint64_t lflags, int64_t fd, uint64_t off);
+int64_t handle_munmap(uint64_t addr, uint64_t len);
+int64_t handle_mremap(uint64_t old_addr, uint64_t old_size, uint64_t new_size,
+    uint64_t flags);
+void tr_mmap_on_close(int fd);
 int64_t handle_brk(uint64_t req);
 int64_t handle_sysinfo(uint64_t ptr);
 int64_t handle_arch_prctl(uint64_t code, uint64_t addr);
@@ -67,6 +71,9 @@ int is_proc_self_exe(const char *path);
 int try_open_proc_self_fd(const char *path, uint64_t lflags, int64_t *out_fd);
 const char *resolve_linux_path(const char *path, char *buf, size_t bufsz,
     int nofollow);
+int is_linux_state_path(const char *p);
+const char *resolve_linux_state_path(const char *path, char *buf,
+    size_t bufsz);
 int64_t handle_open(uint64_t path_ptr, uint64_t lflags, uint64_t mode);
 int64_t handle_openat(uint64_t dfd, uint64_t path_ptr, uint64_t lflags,
     uint64_t mode);

@@ -832,6 +832,7 @@ handle_close(uint64_t fd)
 		sfd_unlock();
 	}
 	nl_close_fd((int)fd);
+	tr_mmap_on_close((int)fd);
 	return bsd_neg_to_linux(dfly_syscall1(DFLY_SYS_close, fd));
 }
 

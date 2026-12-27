@@ -87,11 +87,27 @@ is_host_only_etc(const char *p)
 	       k_streq(p, "/etc/localtime");
 }
 
+int
+is_linux_state_path(const char *p)
+{
+	if (p == NULL || p[0] != '/')
+		return 0;
+	if (g_linux_root[0] != 0 && path_in_tree(p, g_linux_root))
+		return 0;
+	return path_in_tree(p, "/var/lib/dpkg") ||
+	       path_in_tree(p, "/var/lib/apt") ||
+	       path_in_tree(p, "/var/cache/apt") ||
+	       path_in_tree(p, "/var/log/apt") ||
+	       k_streq(p, "/var/log/dpkg.log") ||
+	       k_streq(p, "/var/log/alternatives.log");
+}
+
 static int
 is_strict_linux_sysroot_path(const char *p)
 {
 	return path_in_tree(p, "/usr/include") ||
-	       path_in_tree(p, "/usr/lib/gcc");
+	       path_in_tree(p, "/usr/lib/gcc") ||
+	       is_linux_state_path(p);
 }
 
 static int
@@ -112,9 +128,22 @@ is_linux_sysroot_path(const char *p)
 	       path_in_tree(p, "/usr/libexec") ||
 	       path_in_tree(p, "/etc") ||
 	       path_in_tree(p, "/usr/share") ||
-	       path_in_tree(p, "/var/lib/dpkg") ||
-	       path_in_tree(p, "/var/lib/apt") ||
-	       path_in_tree(p, "/var/cache/apt");
+	       is_linux_state_path(p);
+}
+
+const char *
+resolve_linux_state_path(const char *path, char *buf, size_t bufsz)
+{
+	if (g_linux_root[0] == 0 || path == NULL || path[0] != '/' ||
+	    !is_linux_state_path(path))
+		return path;
+	size_t rlen = k_strlen(g_linux_root);
+	size_t plen = k_strlen(path);
+	if (rlen == 0 || rlen + plen + 1 > bufsz)
+		return path;
+	k_memcpy(buf, g_linux_root, rlen);
+	k_memcpy(buf + rlen, path, plen + 1);
+	return buf;
 }
 
 const char *
@@ -152,7 +181,7 @@ handle_open(uint64_t path_ptr, uint64_t lflags, uint64_t mode)
 	if (try_open_proc_virtual(path, lflags, &pfd))
 		return pfd;
 	char rbuf[512];
-	if (!(lflags & L_O_CREAT) && path[0] == '/')
+	if ((!(lflags & L_O_CREAT) || is_linux_state_path(path)) && path[0] == '/')
 		path = resolve_linux_path(path, rbuf, sizeof(rbuf), 0);
 	return bsd_neg_to_linux(dfly_syscall3(DFLY_SYS_open,
 	    (uint64_t)(uintptr_t)path,
@@ -171,7 +200,7 @@ handle_openat(uint64_t dfd, uint64_t path_ptr, uint64_t lflags, uint64_t mode)
 	if (try_open_proc_virtual(path, lflags, &pfd))
 		return pfd;
 	char rbuf[512];
-	if (!(lflags & L_O_CREAT) && path[0] == '/')
+	if ((!(lflags & L_O_CREAT) || is_linux_state_path(path)) && path[0] == '/')
 		path = resolve_linux_path(path, rbuf, sizeof(rbuf), 0);
 	return bsd_neg_to_linux(dfly_syscall4(DFLY_SYS_openat,
 	    trans_dirfd((int64_t)dfd), (uint64_t)(uintptr_t)path,
@@ -324,8 +353,13 @@ handle_utimensat(uint64_t dfd, uint64_t path_ptr, uint64_t ts_ptr,
 	uint64_t dflags = 0;
 	if (lflags & L_AT_SYMLINK_NOFOLLOW)
 		dflags |= DFLY_AT_SYMLINK_NOFOLLOW;
+	const char *up = (const char *)(uintptr_t)path_ptr;
+	char rbuf[512];
+	if (up[0] == '/')
+		up = resolve_linux_state_path(up, rbuf, sizeof(rbuf));
 	return bsd_neg_to_linux(dfly_syscall4(DFLY_SYS_utimensat,
-	    trans_dirfd((int64_t)dfd), path_ptr, arg_ts, dflags));
+	    trans_dirfd((int64_t)dfd), (uint64_t)(uintptr_t)up,
+	    arg_ts, dflags));
 }
 
 int64_t

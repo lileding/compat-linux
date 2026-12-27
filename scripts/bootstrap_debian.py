@@ -61,6 +61,9 @@ TOOLCHAIN_PACKAGES = [
     "python3",
     "python3-venv",
     "python3-pip",
+    "apt",
+    "debian-archive-keyring",
+    "gpgv",
 ]
 
 USRMERGE_DIRS = ("bin", "sbin", "lib", "lib64")
@@ -212,7 +215,11 @@ def prepare_skeleton(target):
         "etc/ssl/certs",
         "var/lib/dpkg/info",
         "var/lib/dpkg/updates",
-        "var/cache/apt",
+        "var/lib/dpkg/triggers",
+        "var/lib/apt/lists/partial",
+        "var/cache/apt/archives/partial",
+        "var/log/apt",
+        "etc/apt/sources.list.d",
         "tmp",
         "proc",
         "dev",
@@ -346,10 +353,10 @@ def main():
             f"Architecture: {meta.get('Architecture', 'amd64')}",
             f"Version: {meta.get('Version', '0')}",
         ]
-        if "Depends" in meta:
-            entry_lines.append(f"Depends: {meta['Depends']}")
-        if "Description" in meta:
-            entry_lines.append(f"Description: {meta['Description']}")
+        for field in ("Multi-Arch", "Pre-Depends", "Depends", "Provides",
+                      "Replaces", "Breaks", "Conflicts", "Description"):
+            if field in meta:
+                entry_lines.append(f"{field}: {meta[field]}")
         status_entries.append("\n".join(entry_lines))
 
     # Fix postinst alternatives/essential links
@@ -413,6 +420,11 @@ def main():
     cert_pem = os.path.join(target, "etc/ssl/cert.pem")
     if not os.path.lexists(cert_pem):
         os.symlink("certs/ca-certificates.crt", cert_pem)
+
+    sources_list = os.path.join(target, "etc/apt/sources.list")
+    if not os.path.exists(sources_list):
+        with open(sources_list, "w") as f:
+            f.write("deb https://deb.debian.org/debian bookworm main\n")
 
     dpkg_status = os.path.join(target, "var/lib/dpkg/status")
     with open(dpkg_status, "w") as f:
