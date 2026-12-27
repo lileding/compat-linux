@@ -337,11 +337,16 @@ exec_with_loader(const char *arg1, const char *arg2, const char *arg3,
 }
 
 static int
-try_exec_linux_root_script(const char *path, uint64_t argv_ptr,
+try_exec_linux_script(const char *path, uint64_t argv_ptr,
     uint64_t envp_ptr, int64_t *out_ret)
 {
-	if (g_linux_root[0] == 0 || g_loader_path[0] == 0 ||
-	    !k_starts_with(path, g_linux_root))
+	if (g_linux_root[0] == 0 || g_loader_path[0] == 0)
+		return 0;
+	if (!k_starts_with(path, g_linux_root) &&
+	    (k_starts_with(path, "/bin/") || k_starts_with(path, "/sbin/") ||
+	     k_starts_with(path, "/usr/bin/") ||
+	     k_starts_with(path, "/usr/sbin/") ||
+	     k_starts_with(path, "/usr/local/")))
 		return 0;
 
 	int64_t fd = dfly_syscall3(DFLY_SYS_open,
@@ -381,19 +386,23 @@ try_exec_linux_root_script(const char *path, uint64_t argv_ptr,
 		alen--;
 	iarg[alen] = 0;
 
+	const char *chosen = NULL;
 	char cand[512];
-	size_t rlen = k_strlen(g_linux_root);
-	if (rlen + ilen + 1 > sizeof(cand))
+	if (is_linux_elf_binary(interp)) {
+		chosen = interp;
+	} else {
+		size_t rlen = k_strlen(g_linux_root);
+		if (rlen + ilen + 1 <= sizeof(cand)) {
+			k_memcpy(cand, g_linux_root, rlen);
+			k_memcpy(cand + rlen, interp, ilen + 1);
+			if (is_linux_elf_binary(cand))
+				chosen = cand;
+		}
+	}
+	if (chosen == NULL)
 		return 0;
-	k_memcpy(cand, g_linux_root, rlen);
-	k_memcpy(cand + rlen, interp, ilen + 1);
 
-	struct dfly_stat st;
-	if (dfly_syscall4(DFLY_SYS_fstatat, DFLY_AT_FDCWD,
-	    (uint64_t)(uintptr_t)cand, (uint64_t)(uintptr_t)&st, 0) != 0)
-		return 0;
-
-	*out_ret = exec_with_loader(cand, (iarg[0] != 0) ? iarg : NULL, path,
+	*out_ret = exec_with_loader(chosen, (iarg[0] != 0) ? iarg : NULL, path,
 	    NULL, argv_ptr, envp_ptr);
 	return 1;
 }
@@ -508,7 +517,7 @@ handle_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr)
 	}
 
 	int64_t sret = 0;
-	if (try_exec_linux_root_script(path, argv_ptr, envp_ptr, &sret))
+	if (try_exec_linux_script(path, argv_ptr, envp_ptr, &sret))
 		return sret;
 
 	const char *native_envp[256];

@@ -1,0 +1,140 @@
+#!/bin/sh
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPO_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+CL="${COMPAT_LINUX_BIN:-$REPO_DIR/build/compat-linux}"
+ROOT="${1:-$REPO_DIR/build/toolchain-root}"
+CACHE="$REPO_DIR/build/lfs-cache"
+GUEST_PATH="$ROOT/usr/bin:$ROOT/bin:/usr/local/bin:/usr/bin:/bin"
+
+ZLIB_VER="1.3.1"
+ZLIB_TAR="$CACHE/zlib-${ZLIB_VER}.tar.gz"
+ZLIB_URL="https://zlib.net/zlib-${ZLIB_VER}.tar.gz"
+
+M4_VER="1.4.19"
+M4_TAR="$CACHE/m4-${M4_VER}.tar.xz"
+M4_URL="https://ftp.gnu.org/gnu/m4/m4-${M4_VER}.tar.xz"
+
+if [ ! -x "$CL" ]; then
+	echo "error: compat-linux binary not found: $CL" >&2
+	exit 1
+fi
+if [ ! -x "$ROOT/usr/bin/gcc" ] || [ ! -x "$ROOT/usr/bin/make" ]; then
+	echo "error: gcc/make missing in $ROOT" >&2
+	exit 1
+fi
+
+download_if_missing() {
+	url="$1"
+	dest="$2"
+	if [ -f "$dest" ]; then
+		return 0
+	fi
+	if command -v fetch >/dev/null 2>&1; then
+		fetch -o "$dest" "$url"
+	elif command -v curl >/dev/null 2>&1; then
+		curl -fsSL -o "$dest" "$url"
+	else
+		echo "error: neither fetch nor curl available to download $url" >&2
+		exit 1
+	fi
+}
+
+mkdir -p "$CACHE"
+download_if_missing "$ZLIB_URL" "$ZLIB_TAR"
+download_if_missing "$M4_URL" "$M4_TAR"
+
+TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/compat-linux-lfs1.XXXXXX")
+trap 'rm -rf "$TMPDIR"' EXIT INT TERM
+
+run_cl() {
+	step_out="$1"
+	step_err="$2"
+	shift 2
+	if ! env -i PATH="$GUEST_PATH" HOME="${HOME:-/}" LC_ALL=C \
+		"$CL" -r "$ROOT" "$@" >"$step_out" 2>"$step_err"; then
+		echo "FAIL: $*" >&2
+		echo "--- stderr ---" >&2
+		cat "$step_err" >&2
+		echo "--- stdout (tail) ---" >&2
+		tail -n 40 "$step_out" >&2
+		exit 1
+	fi
+	if grep -q "UNIMPLEMENTED" "$step_err" "$step_out"; then
+		echo "FAIL: UNIMPLEMENTED syscall during: $*" >&2
+		grep "UNIMPLEMENTED" "$step_err" "$step_out" >&2
+		exit 1
+	fi
+}
+
+echo "=== LFS Tier 1a: zlib-${ZLIB_VER} ==="
+tar -xzf "$ZLIB_TAR" -C "$TMPDIR"
+ZSRC="$TMPDIR/zlib-${ZLIB_VER}"
+ZINST="$TMPDIR/zlib-inst"
+(
+	cd "$ZSRC"
+	run_cl "$TMPDIR/zlib-conf.out" "$TMPDIR/zlib-conf.err" \
+		"$ROOT/bin/sh" ./configure --prefix="$ZINST"
+	run_cl "$TMPDIR/zlib-make.out" "$TMPDIR/zlib-make.err" \
+		"$ROOT/usr/bin/make"
+	run_cl "$TMPDIR/zlib-test.out" "$TMPDIR/zlib-test.err" \
+		"$ROOT/usr/bin/make" test
+	run_cl "$TMPDIR/zlib-inst.out" "$TMPDIR/zlib-inst.err" \
+		"$ROOT/usr/bin/make" install
+)
+grep -q '\*\*\* zlib test OK \*\*\*' "$TMPDIR/zlib-test.out" "$TMPDIR/zlib-test.err"
+grep -q '\*\*\* zlib shared test OK \*\*\*' "$TMPDIR/zlib-test.out" "$TMPDIR/zlib-test.err"
+
+cat > "$TMPDIR/ztest.c" <<'EOF'
+#include <stdio.h>
+#include <string.h>
+#include <zlib.h>
+int main(void) {
+	const char *msg = "hello lfs zlib!";
+	unsigned char zbuf[128], out[128];
+	uLongf zlen = sizeof(zbuf), olen = sizeof(out);
+	if (compress(zbuf, &zlen, (const Bytef *)msg, (uLong)strlen(msg) + 1) != Z_OK)
+		return 1;
+	if (uncompress(out, &olen, zbuf, zlen) != Z_OK)
+		return 2;
+	puts((const char *)out);
+	return 0;
+}
+EOF
+run_cl "$TMPDIR/ztest-cc.out" "$TMPDIR/ztest-cc.err" \
+	"$ROOT/usr/bin/gcc" -I"$ZINST/include" "$TMPDIR/ztest.c" \
+	-L"$ZINST/lib" -Wl,-rpath,"$ZINST/lib" -lz -o "$TMPDIR/ztest"
+run_cl "$TMPDIR/ztest-elf.out" "$TMPDIR/ztest-elf.err" \
+	"$ROOT/usr/bin/readelf" -l "$TMPDIR/ztest"
+grep -q 'ld-linux-x86-64.so.2' "$TMPDIR/ztest-elf.out"
+run_cl "$TMPDIR/ztest-run.out" "$TMPDIR/ztest-run.err" "$TMPDIR/ztest"
+[ "$(cat "$TMPDIR/ztest-run.out")" = "hello lfs zlib!" ]
+echo "zlib-${ZLIB_VER} PASS"
+
+echo "=== LFS Tier 1b: m4-${M4_VER} ==="
+tar -xf "$M4_TAR" -C "$TMPDIR"
+MSRC="$TMPDIR/m4-${M4_VER}"
+MINST="$TMPDIR/m4-inst"
+(
+	cd "$MSRC"
+	run_cl "$TMPDIR/m4-conf.out" "$TMPDIR/m4-conf.err" \
+		"$ROOT/bin/sh" ./configure --prefix="$MINST"
+	run_cl "$TMPDIR/m4-make.out" "$TMPDIR/m4-make.err" \
+		"$ROOT/usr/bin/make"
+	run_cl "$TMPDIR/m4-inst.out" "$TMPDIR/m4-inst.err" \
+		"$ROOT/usr/bin/make" install
+)
+grep -q 'checking build system type... x86_64-pc-linux-gnu' "$TMPDIR/m4-conf.out"
+grep -q 'checking host system type... x86_64-pc-linux-gnu' "$TMPDIR/m4-conf.out"
+grep -q 'checking for stdio_ext.h... yes' "$TMPDIR/m4-conf.out"
+run_cl "$TMPDIR/m4-elf.out" "$TMPDIR/m4-elf.err" \
+	"$ROOT/usr/bin/readelf" -l "$MINST/bin/m4"
+grep -q 'ld-linux-x86-64.so.2' "$TMPDIR/m4-elf.out"
+
+printf 'define(X, 42)X X ok\n' > "$TMPDIR/test.m4"
+run_cl "$TMPDIR/m4-run.out" "$TMPDIR/m4-run.err" "$MINST/bin/m4" "$TMPDIR/test.m4"
+[ "$(cat "$TMPDIR/m4-run.out")" = "42 42 ok" ]
+echo "m4-${M4_VER} PASS"
+
+echo "LFS_TIER1_TEST_PASS"

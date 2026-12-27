@@ -36,8 +36,10 @@ is_proc_self_exe(const char *path)
 }
 
 int
-try_open_proc_self_fd(const char *path, uint64_t lflags, int64_t *out_fd)
+parse_proc_self_fd(const char *path, uint64_t *out_fd)
 {
+	if (path == NULL)
+		return 0;
 	const char *p = NULL;
 	const char *p1 = "/proc/self/fd/";
 	const char *p2 = "/proc/thread-self/fd/";
@@ -62,6 +64,16 @@ try_open_proc_self_fd(const char *path, uint64_t lflags, int64_t *out_fd)
 		p++;
 	}
 	if (*p != 0)
+		return 0;
+	*out_fd = target_fd;
+	return 1;
+}
+
+int
+try_open_proc_self_fd(const char *path, uint64_t lflags, int64_t *out_fd)
+{
+	uint64_t target_fd = 0;
+	if (!parse_proc_self_fd(path, &target_fd))
 		return 0;
 	uint64_t cmd = (lflags & L_O_CLOEXEC) ?
 	    DFLY_F_DUPFD_CLOEXEC : DFLY_F_DUPFD;
@@ -183,9 +195,12 @@ handle_open(uint64_t path_ptr, uint64_t lflags, uint64_t mode)
 	char rbuf[512];
 	if ((!(lflags & L_O_CREAT) || is_linux_state_path(path)) && path[0] == '/')
 		path = resolve_linux_path(path, rbuf, sizeof(rbuf), 0);
-	return bsd_neg_to_linux(dfly_syscall3(DFLY_SYS_open,
+	int64_t r = dfly_syscall3(DFLY_SYS_open,
 	    (uint64_t)(uintptr_t)path,
-	    linux_oflags_to_dfly(lflags), mode));
+	    linux_oflags_to_dfly(lflags), mode);
+	if ((lflags & L_O_NOFOLLOW) && r == -31 /* EMLINK */)
+		return (lflags & L_O_PATH) ? -L_EOPNOTSUPP : -L_ELOOP;
+	return bsd_neg_to_linux(r);
 }
 
 int64_t
@@ -202,9 +217,12 @@ handle_openat(uint64_t dfd, uint64_t path_ptr, uint64_t lflags, uint64_t mode)
 	char rbuf[512];
 	if ((!(lflags & L_O_CREAT) || is_linux_state_path(path)) && path[0] == '/')
 		path = resolve_linux_path(path, rbuf, sizeof(rbuf), 0);
-	return bsd_neg_to_linux(dfly_syscall4(DFLY_SYS_openat,
+	int64_t r = dfly_syscall4(DFLY_SYS_openat,
 	    trans_dirfd((int64_t)dfd), (uint64_t)(uintptr_t)path,
-	    linux_oflags_to_dfly(lflags), mode));
+	    linux_oflags_to_dfly(lflags), mode);
+	if ((lflags & L_O_NOFOLLOW) && r == -31 /* EMLINK */)
+		return (lflags & L_O_PATH) ? -L_EOPNOTSUPP : -L_ELOOP;
+	return bsd_neg_to_linux(r);
 }
 
 static void

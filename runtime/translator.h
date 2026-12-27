@@ -68,6 +68,7 @@ int64_t handle_clock_nanosleep(uint64_t lclk, uint64_t flags, uint64_t req_ptr,
 
 /* tr_fs.c */
 int is_proc_self_exe(const char *path);
+int parse_proc_self_fd(const char *path, uint64_t *out_fd);
 int try_open_proc_self_fd(const char *path, uint64_t lflags, int64_t *out_fd);
 const char *resolve_linux_path(const char *path, char *buf, size_t bufsz,
     int nofollow);

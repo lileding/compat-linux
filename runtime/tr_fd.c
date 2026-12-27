@@ -938,6 +938,10 @@ handle_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg)
 	case L_F_DUPFD_CLOEXEC:
 		return bsd_neg_to_linux(dfly_syscall3(DFLY_SYS_fcntl, fd,
 		    DFLY_F_DUPFD_CLOEXEC, arg));
+	case L_F_GETPIPE_SZ:
+		return 16384;
+	case L_F_SETPIPE_SZ:
+		return ((int64_t)arg <= 0) ? -L_EINVAL : 16384;
 	case L_F_GETLK:
 	case L_F_SETLK:
 	case L_F_SETLKW: {

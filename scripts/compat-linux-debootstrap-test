@@ -1,0 +1,64 @@
+#!/bin/sh
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPO_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+CL="${COMPAT_LINUX_BIN:-$REPO_DIR/build/compat-linux}"
+ROOT="${1:-$REPO_DIR/build/toolchain-root}"
+CACHE="$REPO_DIR/build/debootstrap-cache"
+MIRROR="${DEBIAN_MIRROR:-https://deb.debian.org/debian}"
+
+if [ ! -x "$CL" ]; then
+	echo "error: compat-linux binary not found: $CL" >&2
+	exit 1
+fi
+if [ ! -f "$ROOT/usr/sbin/debootstrap" ] || [ ! -x "$ROOT/usr/bin/fakeroot-tcp" ]; then
+	echo "error: debootstrap/fakeroot-tcp missing in $ROOT" >&2
+	exit 1
+fi
+
+LIBFR="$ROOT/usr/lib/x86_64-linux-gnu/libfakeroot/libfakeroot-tcp.so"
+mkdir -p "$CACHE"
+TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/compat-linux-deboot.XXXXXX")
+trap 'rm -rf "$TMPDIR"' EXIT INT TERM
+
+# Line 544 of Debian bookworm's debootstrap hardcodes /usr/bin/dpkg.
+sed 's|/usr/bin/dpkg --print-architecture|dpkg --print-architecture|' \
+	"$ROOT/usr/sbin/debootstrap" > "$TMPDIR/debootstrap"
+chmod 755 "$TMPDIR/debootstrap"
+
+echo "=== debootstrap --foreign --variant=minbase (bookworm) ==="
+env -i PATH="$ROOT/usr/sbin:$ROOT/usr/bin:/usr/local/bin:/usr/bin:/bin" \
+	HOME="${HOME:-/}" DEBOOTSTRAP_DIR="$ROOT/usr/share/debootstrap" \
+	"$CL" -r "$ROOT" "$ROOT/bin/dash" "$ROOT/usr/bin/fakeroot-tcp" \
+	-l "$LIBFR" --faked "$ROOT/usr/bin/faked-tcp" \
+	"$ROOT/bin/dash" "$TMPDIR/debootstrap" \
+	--foreign --variant=minbase --arch=amd64 \
+	--cache-dir="$CACHE" \
+	--keyring="$ROOT/usr/share/keyrings/debian-archive-keyring.gpg" \
+	bookworm "$TMPDIR/deb-root" "$MIRROR" >"$TMPDIR/deboot.out" 2>"$TMPDIR/deboot.err"
+
+if grep -q "UNIMPLEMENTED" "$TMPDIR/deboot.err" "$TMPDIR/deboot.out"; then
+	echo "FAIL: UNIMPLEMENTED syscall during debootstrap" >&2
+	grep "UNIMPLEMENTED" "$TMPDIR/deboot.err" "$TMPDIR/deboot.out" >&2
+	exit 1
+fi
+
+echo "=== boot freshly debootstrapped root ==="
+out=$(env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="${HOME:-/}" \
+	"$CL" -r "$TMPDIR/deb-root" "$TMPDIR/deb-root/bin/dash" -c 'echo DEBOOTSTRAP_BOOT_OK' 2>"$TMPDIR/boot.err")
+[ "$out" = "DEBOOTSTRAP_BOOT_OK" ]
+env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="${HOME:-/}" \
+	"$CL" -r "$TMPDIR/deb-root" "$TMPDIR/deb-root/usr/bin/dpkg" --version >"$TMPDIR/dpkg.out" 2>>"$TMPDIR/boot.err"
+grep -q "Debian 'dpkg'" "$TMPDIR/dpkg.out"
+env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="${HOME:-/}" \
+	"$CL" -r "$TMPDIR/deb-root" "$TMPDIR/deb-root/usr/bin/apt-get" --version >"$TMPDIR/apt.out" 2>>"$TMPDIR/boot.err"
+grep -q "^apt " "$TMPDIR/apt.out"
+
+if grep -q "UNIMPLEMENTED" "$TMPDIR/boot.err"; then
+	echo "FAIL: UNIMPLEMENTED syscall while booting debootstrapped root" >&2
+	cat "$TMPDIR/boot.err" >&2
+	exit 1
+fi
+
+echo "DEBOOTSTRAP_TEST_PASS"

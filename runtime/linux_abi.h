@@ -35,8 +35,10 @@
 #define L_SYS_madvise		28
 #define L_SYS_dup		32
 #define L_SYS_dup2		33
+#define L_SYS_pause		34
 #define L_SYS_nanosleep		35
 #define L_SYS_getitimer		36
+#define L_SYS_alarm		37
 #define L_SYS_setitimer		38
 #define L_SYS_getpid		39
 #define L_SYS_sendfile		40
@@ -112,6 +114,7 @@
 #define L_SYS_getsid		124
 #define L_SYS_capget		125
 #define L_SYS_capset		126
+#define L_SYS_rt_sigsuspend	130
 #define L_SYS_sigaltstack	131
 #define L_SYS_mknod		133
 #define L_SYS_statfs		137
@@ -159,6 +162,7 @@
 #define L_SYS_inotify_add_watch	254
 #define L_SYS_inotify_rm_watch	255
 #define L_SYS_set_robust_list	273
+#define L_SYS_splice		275
 #define L_SYS_sync_file_range	277
 #define L_SYS_utimensat		280
 #define L_SYS_epoll_pwait	281
@@ -253,6 +257,7 @@ _Static_assert(sizeof(struct linux_iovec) == 16, "linux_iovec size");
 #define L_O_LARGEFILE		0x8000
 #define L_O_DIRECTORY		0x10000
 #define L_O_NOFOLLOW		0x20000
+#define L_O_PATH		0x200000
 #define L_O_CLOEXEC		0x80000
 #define L_O_SYNC		0x101000
 
@@ -272,6 +277,8 @@ _Static_assert(sizeof(struct linux_iovec) == 16, "linux_iovec size");
 #define L_F_GETFL		3
 #define L_F_SETFL		4
 #define L_F_DUPFD_CLOEXEC	1030
+#define L_F_SETPIPE_SZ		1031
+#define L_F_GETPIPE_SZ		1032
 #define L_F_GETLK		5
 #define L_F_SETLK		6
 #define L_F_SETLKW		7

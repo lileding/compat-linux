@@ -64,6 +64,13 @@ TOOLCHAIN_PACKAGES = [
     "apt",
     "debian-archive-keyring",
     "gpgv",
+    "debootstrap",
+    "wget",
+    "xz-utils",
+    "bzip2",
+    "zstd",
+    "patch",
+    "fakeroot",
 ]
 
 USRMERGE_DIRS = ("bin", "sbin", "lib", "lib64")
@@ -379,6 +386,16 @@ def main():
     gxx_p = os.path.join(target, "usr/bin/g++")
     if not os.path.lexists(cxx_p) and os.path.exists(gxx_p):
         os.symlink("g++", cxx_p)
+
+    fr_p = os.path.join(target, "usr/bin/fakeroot")
+    fr_tcp = os.path.join(target, "usr/bin/fakeroot-tcp")
+    if not os.path.lexists(fr_p) and os.path.exists(fr_tcp):
+        os.symlink("fakeroot-tcp", fr_p)
+
+    fd_p = os.path.join(target, "usr/bin/faked")
+    fd_tcp = os.path.join(target, "usr/bin/faked-tcp")
+    if not os.path.lexists(fd_p) and os.path.exists(fd_tcp):
+        os.symlink("faked-tcp", fd_p)
 
     # GCC searches <prefix>/x86_64-linux-gnu/bin/ before PATH for as/ld.
     as_gnu = os.path.join(target, "usr/bin/x86_64-linux-gnu-as")
