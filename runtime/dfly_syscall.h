@@ -198,6 +198,7 @@
 #define DFLY_F_SETFL		4
 #define DFLY_F_DUPFD_CLOEXEC	17
 #define DFLY_F_DUP2FD_CLOEXEC	18
+#define DFLY_F_GETPATH		19
 
 /* DragonFly RLIMIT_* */
 #define DFLY_RLIMIT_CPU		0

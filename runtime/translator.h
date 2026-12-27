@@ -20,6 +20,14 @@ extern char g_guest_cmdline[2048];
 extern size_t g_guest_cmdline_len;
 extern char g_loader_path[512];
 extern char g_linux_root[512];
+extern int g_chroot_mode;
+extern int g_fake_root;
+extern uint32_t g_host_uid;
+extern uint32_t g_host_gid;
+extern uint32_t g_fake_ruid, g_fake_euid, g_fake_suid;
+extern uint32_t g_fake_rgid, g_fake_egid, g_fake_sgid;
+extern uint32_t g_fake_groups[32];
+extern int g_fake_ngroups;
 extern uint64_t g_excl_lo;
 extern uint64_t g_excl_hi;
 
@@ -66,10 +74,17 @@ int64_t handle_clock_getres(uint64_t lclk, uint64_t res);
 int64_t handle_clock_nanosleep(uint64_t lclk, uint64_t flags, uint64_t req_ptr,
     uint64_t rem_ptr);
 
+#define RGP_READ		0
+#define RGP_WRITE		1
+#define RGP_NOFOLLOW		2
+
 /* tr_fs.c */
 int is_proc_self_exe(const char *path);
 int parse_proc_self_fd(const char *path, uint64_t *out_fd);
 int try_open_proc_self_fd(const char *path, uint64_t lflags, int64_t *out_fd);
+int strip_chroot_prefix(const char *host_path, char *out, size_t outsz);
+int resolve_guest_path(int64_t dfd, const char *path, char *buf, size_t bufsz,
+    int flags, const char **out_path, int *resolved_abs);
 const char *resolve_linux_path(const char *path, char *buf, size_t bufsz,
     int nofollow);
 int is_linux_state_path(const char *p);

@@ -30,6 +30,10 @@ extern char g_guest_cmdline[2048];
 extern size_t g_guest_cmdline_len;
 extern char g_loader_path[512];
 extern char g_linux_root[512];
+extern int g_chroot_mode;
+extern int g_fake_root;
+extern uint32_t g_host_uid;
+extern uint32_t g_host_gid;
 extern uint64_t g_excl_lo;
 extern uint64_t g_excl_hi;
 
@@ -350,7 +354,7 @@ resolve_interp_path(const char *interp, char *out, size_t outsz)
 	    (int)sizeof(cand))
 		return interp;
 
-	for (int hop = 0; hop < 4; hop++) {
+	for (int hop = 0; hop < 16; hop++) {
 		char target[PATH_MAX];
 		ssize_t rl = readlink(cand, target, sizeof(target) - 1);
 		if (rl <= 0)
@@ -385,10 +389,12 @@ static void
 usage(const char *prog, FILE *out)
 {
 	fprintf(out,
-	    "Usage: %s [-r <sysroot>] [-a <argv0>] [-t] [-h] [--] <linux-elf64-binary> [args...]\n"
+	    "Usage: %s [-r <sysroot> | -C <dir>] [-F] [-a <argv0>] [-t] [-h] [--] <linux-elf64-binary> [args...]\n"
 	    "\n"
 	    "Options:\n"
 	    "  -r, --root <dir>    Linux sysroot overlay (default: /compat/linux)\n"
+	    "  -C, --chroot <dir>  Run inside a virtual chroot directory\n"
+	    "  -F, --fake-root     Emulate uid/gid 0 and root-only metadata ops\n"
 	    "  -a, --argv0 <name>  Override guest argv[0]\n"
 	    "  -t, --trace         Trace translated Linux syscalls to stderr\n"
 	    "  -h, --help          Show this help and exit\n"
@@ -402,6 +408,9 @@ usage(const char *prog, FILE *out)
 int
 main(int argc, char **argv, char **envp)
 {
+	g_host_uid = (uint32_t)getuid();
+	g_host_gid = (uint32_t)getgid();
+
 	if (getenv("COMPAT_LINUX_TRACE") != NULL ||
 	    getenv("DFLY_LINUX_TRACE") != NULL)
 		g_trace_syscalls = 1;
@@ -446,7 +455,23 @@ main(int argc, char **argv, char **envp)
 				return 2;
 			}
 			lroot = argv[argi + 1];
+			g_chroot_mode = 0;
 			argi += 2;
+		} else if (strcmp(opt, "-C") == 0 ||
+		    strcmp(opt, "--chroot") == 0) {
+			if (argi + 1 >= argc) {
+				fprintf(stderr, "%s: %s requires an argument\n",
+				    argv[0], opt);
+				usage(argv[0], stderr);
+				return 2;
+			}
+			lroot = argv[argi + 1];
+			g_chroot_mode = 1;
+			argi += 2;
+		} else if (strcmp(opt, "-F") == 0 ||
+		    strcmp(opt, "--fake-root") == 0) {
+			g_fake_root = 1;
+			argi++;
 		} else {
 			fprintf(stderr, "%s: unknown option: %s\n",
 			    argv[0], opt);
@@ -460,15 +485,41 @@ main(int argc, char **argv, char **envp)
 		return 1;
 	}
 
-	snprintf(g_linux_root, sizeof(g_linux_root), "%s", lroot);
+	if (g_chroot_mode) {
+		char canon_root[PATH_MAX];
+		if (realpath(lroot, canon_root) != NULL &&
+		    strlen(canon_root) < sizeof(g_linux_root))
+			memcpy(g_linux_root, canon_root,
+			    strlen(canon_root) + 1);
+		else
+			snprintf(g_linux_root, sizeof(g_linux_root), "%s", lroot);
+	} else {
+		snprintf(g_linux_root, sizeof(g_linux_root), "%s", lroot);
+	}
 	size_t rlen = strlen(g_linux_root);
 	while (rlen > 1 && g_linux_root[rlen - 1] == '/')
 		g_linux_root[--rlen] = '\0';
+
+	if (g_chroot_mode && rlen > 1) {
+		char cwd[PATH_MAX];
+		if (getcwd(cwd, sizeof(cwd)) == NULL ||
+		    !(strncmp(cwd, g_linux_root, rlen) == 0 &&
+		    (cwd[rlen] == '\0' || cwd[rlen] == '/'))) {
+			(void)chdir(g_linux_root);
+		}
+	}
 
 	if (realpath(argv[0], g_loader_path) == NULL)
 		snprintf(g_loader_path, sizeof(g_loader_path), "%s", argv[0]);
 
 	const char *elf_path = argv[argi];
+	char chroot_elf[PATH_MAX];
+	if (g_chroot_mode && elf_path[0] == '/' &&
+	    !(rlen > 1 && strncmp(elf_path, g_linux_root, rlen) == 0 &&
+	    (elf_path[rlen] == '\0' || elf_path[rlen] == '/'))) {
+		elf_path = resolve_interp_path(elf_path, chroot_elf,
+		    sizeof(chroot_elf));
+	}
 	char resolved_exe[PATH_MAX];
 	if (realpath(elf_path, resolved_exe) != NULL &&
 	    strlen(resolved_exe) < sizeof(g_guest_exe_path)) {
@@ -560,10 +611,10 @@ main(int argc, char **argv, char **envp)
 	push_u64(&sp, 100); push_u64(&sp, L_AT_CLKTCK);
 	push_u64(&sp, 0x178bfbff); push_u64(&sp, L_AT_HWCAP);
 	push_u64(&sp, at_platform); push_u64(&sp, L_AT_PLATFORM);
-	push_u64(&sp, getegid()); push_u64(&sp, L_AT_EGID);
-	push_u64(&sp, getgid()); push_u64(&sp, L_AT_GID);
-	push_u64(&sp, geteuid()); push_u64(&sp, L_AT_EUID);
-	push_u64(&sp, getuid()); push_u64(&sp, L_AT_UID);
+	push_u64(&sp, g_fake_root ? 0 : getegid()); push_u64(&sp, L_AT_EGID);
+	push_u64(&sp, g_fake_root ? 0 : getgid()); push_u64(&sp, L_AT_GID);
+	push_u64(&sp, g_fake_root ? 0 : geteuid()); push_u64(&sp, L_AT_EUID);
+	push_u64(&sp, g_fake_root ? 0 : getuid()); push_u64(&sp, L_AT_UID);
 	push_u64(&sp, main_elf.entry); push_u64(&sp, L_AT_ENTRY);
 	push_u64(&sp, at_base); push_u64(&sp, L_AT_BASE);
 	push_u64(&sp, 4096); push_u64(&sp, L_AT_PAGESZ);

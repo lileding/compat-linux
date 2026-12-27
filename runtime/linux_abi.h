@@ -126,6 +126,8 @@
 #define L_SYS_setrlimit		160
 #define L_SYS_chroot		161
 #define L_SYS_sync		162
+#define L_SYS_mount		165
+#define L_SYS_umount2		166
 #define L_SYS_gettid		186
 #define L_SYS_tkill		200
 #define L_SYS_time		201

@@ -272,11 +272,16 @@ append_loader_argv(const char **dst, int max, const char *argv0)
 {
 	int idx = 0;
 	dst[idx++] = g_loader_path;
-	if (g_linux_root[0] != 0 &&
+	if (g_chroot_mode && g_linux_root[0] != 0 && idx + 2 < max) {
+		dst[idx++] = "-C";
+		dst[idx++] = g_linux_root;
+	} else if (g_linux_root[0] != 0 &&
 	    !k_streq(g_linux_root, "/compat/linux") && idx + 2 < max) {
 		dst[idx++] = "-r";
 		dst[idx++] = g_linux_root;
 	}
+	if (g_fake_root && idx + 1 < max)
+		dst[idx++] = "-F";
 	if (argv0 != NULL && argv0[0] != 0 && idx + 2 < max) {
 		dst[idx++] = "-a";
 		dst[idx++] = argv0;
@@ -299,8 +304,8 @@ exec_with_loader(const char *arg1, const char *arg2, const char *arg3,
 			orig_extra++;
 	}
 
-	/* loader + optional "-r root" + optional "-a argv0" + optional "-t" + "--" + up to 3 prefix args + orig[1..] + NULL */
-	size_t need = 7 + 3 + orig_extra + 1;
+	/* loader + optional "-C/-r root" + optional "-F" + optional "-a argv0" + optional "-t" + "--" + up to 3 prefix args + orig[1..] + NULL */
+	size_t need = 9 + 3 + orig_extra + 1;
 	const char *stack_argv[256];
 	const char **new_argv = stack_argv;
 	size_t map_sz = 0;
@@ -337,12 +342,12 @@ exec_with_loader(const char *arg1, const char *arg2, const char *arg3,
 }
 
 static int
-try_exec_linux_script(const char *path, uint64_t argv_ptr,
-    uint64_t envp_ptr, int64_t *out_ret)
+try_exec_linux_script(const char *path, const char *script_arg,
+    uint64_t argv_ptr, uint64_t envp_ptr, int64_t *out_ret)
 {
 	if (g_linux_root[0] == 0 || g_loader_path[0] == 0)
 		return 0;
-	if (!k_starts_with(path, g_linux_root) &&
+	if (!g_chroot_mode && !k_starts_with(path, g_linux_root) &&
 	    (k_starts_with(path, "/bin/") || k_starts_with(path, "/sbin/") ||
 	     k_starts_with(path, "/usr/bin/") ||
 	     k_starts_with(path, "/usr/sbin/") ||
@@ -388,7 +393,14 @@ try_exec_linux_script(const char *path, uint64_t argv_ptr,
 
 	const char *chosen = NULL;
 	char cand[512];
-	if (is_linux_elf_binary(interp)) {
+	if (g_chroot_mode) {
+		const char *rip = NULL;
+		if (resolve_guest_path(L_AT_FDCWD, interp, cand, sizeof(cand),
+		    RGP_READ, &rip, NULL) == 0 &&
+		    is_linux_elf_binary(rip)) {
+			chosen = rip;
+		}
+	} else if (is_linux_elf_binary(interp)) {
 		chosen = interp;
 	} else {
 		size_t rlen = k_strlen(g_linux_root);
@@ -402,7 +414,8 @@ try_exec_linux_script(const char *path, uint64_t argv_ptr,
 	if (chosen == NULL)
 		return 0;
 
-	*out_ret = exec_with_loader(chosen, (iarg[0] != 0) ? iarg : NULL, path,
+	*out_ret = exec_with_loader(chosen, (iarg[0] != 0) ? iarg : NULL,
+	    g_chroot_mode ? script_arg : path,
 	    NULL, argv_ptr, envp_ptr);
 	return 1;
 }
@@ -482,28 +495,46 @@ handle_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr)
 {
 	if (path_ptr == 0)
 		return -L_EFAULT;
-	const char *path = (const char *)(uintptr_t)path_ptr;
+	const char *orig_path = (const char *)(uintptr_t)path_ptr;
+	const char *path = orig_path;
 	if (is_proc_self_exe(path))
 		path = g_guest_exe_path;
 	char rbuf[512];
-	if (path[0] == '/')
+	if (g_chroot_mode) {
+		int rerr = resolve_guest_path(L_AT_FDCWD, path, rbuf,
+		    sizeof(rbuf), RGP_READ, &path, NULL);
+		if (rerr < 0)
+			return rerr;
+	} else if (path[0] == '/') {
 		path = resolve_linux_path(path, rbuf, sizeof(rbuf), 0);
+	}
 
-	/* Keep /bin/sh (used by make/cmake/system()/popen()) inside SUD. */
+	/* Keep /bin/sh (used by make/cmake/system()/popen()) inside SUD;
+	 * under -F (e.g. debootstrap, which resets PATH to standard dirs),
+	 * prefer Linux binaries in g_linux_root for standard system bin dirs. */
 	char shbuf[512];
-	if (g_linux_root[0] != 0 &&
-	    (k_streq(path, "/bin/sh") || k_streq(path, "/usr/bin/sh"))) {
-		size_t rlen = k_strlen(g_linux_root);
-		const char *suffix = "/bin/sh";
-		size_t slen = k_strlen(suffix);
-		if (rlen + slen + 1 <= sizeof(shbuf)) {
-			k_memcpy(shbuf, g_linux_root, rlen);
-			k_memcpy(shbuf + rlen, suffix, slen + 1);
-			struct dfly_stat st;
-			if (dfly_syscall4(DFLY_SYS_fstatat, DFLY_AT_FDCWD,
-			    (uint64_t)(uintptr_t)shbuf,
-			    (uint64_t)(uintptr_t)&st, 0) == 0)
-				path = shbuf;
+	if (!g_chroot_mode && g_linux_root[0] != 0) {
+		const char *suffix = NULL;
+		if (k_streq(path, "/bin/sh") || k_streq(path, "/usr/bin/sh"))
+			suffix = "/bin/sh";
+		else if (g_fake_root &&
+		    (k_starts_with(path, "/bin/") ||
+		     k_starts_with(path, "/sbin/") ||
+		     k_starts_with(path, "/usr/bin/") ||
+		     k_starts_with(path, "/usr/sbin/")))
+			suffix = path;
+		if (suffix != NULL) {
+			size_t rlen = k_strlen(g_linux_root);
+			size_t slen = k_strlen(suffix);
+			if (rlen + slen + 1 <= sizeof(shbuf)) {
+				k_memcpy(shbuf, g_linux_root, rlen);
+				k_memcpy(shbuf + rlen, suffix, slen + 1);
+				struct dfly_stat st;
+				if (dfly_syscall4(DFLY_SYS_fstatat, DFLY_AT_FDCWD,
+				    (uint64_t)(uintptr_t)shbuf,
+				    (uint64_t)(uintptr_t)&st, 0) == 0)
+					path = shbuf;
+			}
 		}
 	}
 
@@ -517,7 +548,7 @@ handle_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr)
 	}
 
 	int64_t sret = 0;
-	if (try_exec_linux_script(path, argv_ptr, envp_ptr, &sret))
+	if (try_exec_linux_script(path, orig_path, argv_ptr, envp_ptr, &sret))
 		return sret;
 
 	const char *native_envp[256];

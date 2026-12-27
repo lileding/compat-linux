@@ -194,10 +194,12 @@ emit_status(int64_t fd)
 {
 	int64_t pid = dfly_syscall0(DFLY_SYS_getpid);
 	int64_t ppid = dfly_syscall0(DFLY_SYS_getppid);
-	int64_t uid = dfly_syscall0(DFLY_SYS_getuid);
-	int64_t euid = dfly_syscall0(DFLY_SYS_geteuid);
-	int64_t gid = dfly_syscall0(DFLY_SYS_getgid);
-	int64_t egid = dfly_syscall0(DFLY_SYS_getegid);
+	int64_t ruid = g_fake_root ? (int64_t)g_fake_ruid : dfly_syscall0(DFLY_SYS_getuid);
+	int64_t euid = g_fake_root ? (int64_t)g_fake_euid : dfly_syscall0(DFLY_SYS_geteuid);
+	int64_t suid = g_fake_root ? (int64_t)g_fake_suid : euid;
+	int64_t rgid = g_fake_root ? (int64_t)g_fake_rgid : dfly_syscall0(DFLY_SYS_getgid);
+	int64_t egid = g_fake_root ? (int64_t)g_fake_egid : dfly_syscall0(DFLY_SYS_getegid);
+	int64_t sgid = g_fake_root ? (int64_t)g_fake_sgid : egid;
 
 	struct fmt_buf fb;
 	fb.len = 0;
@@ -206,11 +208,11 @@ emit_status(int64_t fd)
 	fb_str(&fb, "Tgid:\t"); fb_i64(&fb, pid); fb_ch(&fb, '\n');
 	fb_str(&fb, "Pid:\t"); fb_i64(&fb, pid); fb_ch(&fb, '\n');
 	fb_str(&fb, "PPid:\t"); fb_i64(&fb, ppid); fb_ch(&fb, '\n');
-	fb_str(&fb, "Uid:\t"); fb_i64(&fb, uid); fb_ch(&fb, '\t');
-	fb_i64(&fb, euid); fb_ch(&fb, '\t'); fb_i64(&fb, euid); fb_ch(&fb, '\t');
+	fb_str(&fb, "Uid:\t"); fb_i64(&fb, ruid); fb_ch(&fb, '\t');
+	fb_i64(&fb, euid); fb_ch(&fb, '\t'); fb_i64(&fb, suid); fb_ch(&fb, '\t');
 	fb_i64(&fb, euid); fb_ch(&fb, '\n');
-	fb_str(&fb, "Gid:\t"); fb_i64(&fb, gid); fb_ch(&fb, '\t');
-	fb_i64(&fb, egid); fb_ch(&fb, '\t'); fb_i64(&fb, egid); fb_ch(&fb, '\t');
+	fb_str(&fb, "Gid:\t"); fb_i64(&fb, rgid); fb_ch(&fb, '\t');
+	fb_i64(&fb, egid); fb_ch(&fb, '\t'); fb_i64(&fb, sgid); fb_ch(&fb, '\t');
 	fb_i64(&fb, egid); fb_ch(&fb, '\n');
 	fb_str(&fb, "Threads:\t1\n");
 	fb_flush_fd(fd, &fb);
@@ -256,6 +258,11 @@ try_open_proc_virtual(const char *path, uint64_t lflags, int64_t *out_fd)
 		kind = 4;
 	else if (match_proc_self_file(path, "stat"))
 		kind = 5;
+	else if (k_streq(path, "/proc/filesystems"))
+		kind = 6;
+	else if (k_streq(path, "/proc/mounts") ||
+	    match_proc_self_file(path, "mounts"))
+		kind = 7;
 	else
 		return 0;
 
@@ -274,6 +281,18 @@ try_open_proc_virtual(const char *path, uint64_t lflags, int64_t *out_fd)
 		break;
 	case 4: emit_status(fd); break;
 	case 5: emit_stat(fd); break;
+	case 6: {
+		static const char fs_txt[] =
+		    "nodev\tproc\nnodev\ttmpfs\n\text4\n";
+		write_all(fd, fs_txt, sizeof(fs_txt) - 1);
+		break;
+	}
+	case 7: {
+		static const char mnt_txt[] =
+		    "/dev/root / ext4 rw 0 0\nproc /proc proc rw 0 0\n";
+		write_all(fd, mnt_txt, sizeof(mnt_txt) - 1);
+		break;
+	}
 	}
 
 	dfly_syscall4(DFLY_SYS_lseek, (uint64_t)fd, 0, 0, 0 /* SEEK_SET */);

@@ -182,6 +182,254 @@ resolve_linux_path(const char *path, char *buf, size_t bufsz, int nofollow)
 	return path;
 }
 
+static int
+is_host_dev_passthrough(const char *p)
+{
+	return k_streq(p, "/dev/null") ||
+	       k_streq(p, "/dev/zero") ||
+	       k_streq(p, "/dev/full") ||
+	       k_streq(p, "/dev/random") ||
+	       k_streq(p, "/dev/urandom") ||
+	       k_streq(p, "/dev/tty") ||
+	       k_streq(p, "/dev/ptmx") ||
+	       k_streq(p, "/dev/stdin") ||
+	       k_streq(p, "/dev/stdout") ||
+	       k_streq(p, "/dev/stderr") ||
+	       path_in_tree(p, "/dev/pts") ||
+	       path_in_tree(p, "/dev/fd");
+}
+
+int
+strip_chroot_prefix(const char *host_path, char *out, size_t outsz)
+{
+	if (host_path == NULL || out == NULL || outsz < 2)
+		return 0;
+	if (g_linux_root[0] == 0 || k_streq(g_linux_root, "/")) {
+		k_strlcpy(out, host_path, outsz);
+		return 1;
+	}
+	size_t rlen = k_strlen(g_linux_root);
+	if (!k_starts_with(host_path, g_linux_root))
+		return 0;
+	if (host_path[rlen] == 0) {
+		out[0] = '/';
+		out[1] = 0;
+		return 1;
+	}
+	if (host_path[rlen] == '/') {
+		k_strlcpy(out, host_path + rlen, outsz);
+		return 1;
+	}
+	return 0;
+}
+
+static int
+join_path2(char *dst, size_t dstsz, const char *a, const char *b)
+{
+	size_t alen = k_strlen(a);
+	size_t blen = k_strlen(b);
+	if (alen + blen + 1 > dstsz)
+		return -1;
+	k_memcpy(dst, a, alen);
+	k_memcpy(dst + alen, b, blen + 1);
+	return 0;
+}
+
+static void
+pop_component(char *res)
+{
+	size_t len = k_strlen(res);
+	while (len > 0 && res[len - 1] != '/')
+		len--;
+	if (len > 0)
+		len--;
+	res[len] = 0;
+}
+
+static int
+resolve_chroot_path(int64_t dfd, const char *path, char *out, size_t outsz,
+    int follow_last, int allow_host_dev, const char **result, int *resolved_abs)
+{
+	*result = path;
+	if (resolved_abs != NULL)
+		*resolved_abs = 0;
+	if (path == NULL || path[0] == 0)
+		return 0;
+	if (g_linux_root[0] == 0 || k_streq(g_linux_root, "/"))
+		return 0;
+
+	size_t orig_len = k_strlen(path);
+	if (orig_len > 1 && path[orig_len - 1] == '/')
+		follow_last = 1;
+
+	char res[512];
+	char rem[512];
+	char tmp[512];
+	res[0] = 0;
+
+	if (path[0] == '/') {
+		k_strlcpy(rem, path + 1, sizeof(rem));
+	} else {
+		char dirbuf[512];
+		int64_t dr;
+		if ((int32_t)dfd == L_AT_FDCWD) {
+			dr = dfly_syscall2(DFLY_SYS___getcwd,
+			    (uint64_t)(uintptr_t)dirbuf, sizeof(dirbuf));
+		} else {
+			dr = dfly_syscall3(DFLY_SYS_fcntl,
+			    (uint64_t)(int32_t)dfd, DFLY_F_GETPATH,
+			    (uint64_t)(uintptr_t)dirbuf);
+		}
+		if (dr != 0 || !strip_chroot_prefix(dirbuf, res, sizeof(res)))
+			return 0;
+		if (k_streq(res, "/"))
+			res[0] = 0;
+		k_strlcpy(rem, path, sizeof(rem));
+	}
+
+	int depth = 0;
+	while (rem[0] != 0) {
+		size_t i = 0;
+		while (rem[i] == '/')
+			i++;
+		if (rem[i] == 0)
+			break;
+		size_t start = i;
+		while (rem[i] != 0 && rem[i] != '/')
+			i++;
+		size_t clen = i - start;
+		if (clen >= 256)
+			return -L_EINVAL;
+		char comp[256];
+		k_memcpy(comp, rem + start, clen);
+		comp[clen] = 0;
+
+		const char *rest = rem + i;
+		const char *next = rest;
+		while (*next == '/')
+			next++;
+		int is_last = (*next == 0);
+
+		if (k_streq(comp, ".")) {
+			k_strlcpy(tmp, rest, sizeof(tmp));
+			k_strlcpy(rem, tmp, sizeof(rem));
+			continue;
+		}
+		if (k_streq(comp, "..")) {
+			pop_component(res);
+			k_strlcpy(tmp, rest, sizeof(tmp));
+			k_strlcpy(rem, tmp, sizeof(rem));
+			continue;
+		}
+
+		size_t prev_len = k_strlen(res);
+		if (prev_len + 1 + clen + 1 > sizeof(res))
+			return -L_EINVAL;
+		res[prev_len] = '/';
+		k_memcpy(res + prev_len + 1, comp, clen + 1);
+
+		if (k_streq(res, "/proc")) {
+			if (rest[0] != 0) {
+				if (join_path2(out, outsz, "/proc", rest) < 0)
+					return -L_EINVAL;
+			} else {
+				k_strlcpy(out, "/proc", outsz);
+			}
+			*result = out;
+			if (resolved_abs != NULL)
+				*resolved_abs = 1;
+			return 0;
+		}
+
+		if (!is_last || follow_last) {
+			char hostbuf[512];
+			if (join_path2(hostbuf, sizeof(hostbuf),
+			    g_linux_root, res) < 0)
+				return -L_EINVAL;
+			char linkbuf[256];
+			int64_t rl = dfly_syscall3(DFLY_SYS_readlink,
+			    (uint64_t)(uintptr_t)hostbuf,
+			    (uint64_t)(uintptr_t)linkbuf,
+			    sizeof(linkbuf) - 1);
+			if (rl > 0) {
+				if (++depth > 40)
+					return -L_ELOOP;
+				linkbuf[rl] = 0;
+				const char *lsrc = linkbuf;
+				if (linkbuf[0] == '/') {
+					res[0] = 0;
+					lsrc = linkbuf + 1;
+				} else {
+					res[prev_len] = 0;
+				}
+				if (join_path2(tmp, sizeof(tmp), lsrc, rest) < 0)
+					return -L_EINVAL;
+				k_strlcpy(rem, tmp, sizeof(rem));
+				continue;
+			}
+		}
+
+		k_strlcpy(tmp, rest, sizeof(tmp));
+		k_strlcpy(rem, tmp, sizeof(rem));
+	}
+
+	const char *gpath = (res[0] != 0) ? res : "/";
+	if (allow_host_dev && is_host_dev_passthrough(gpath)) {
+		k_strlcpy(out, gpath, outsz);
+		*result = out;
+		if (resolved_abs != NULL)
+			*resolved_abs = 1;
+		return 0;
+	}
+	if (allow_host_dev && k_streq(gpath, "/etc/resolv.conf")) {
+		char rcbuf[512];
+		struct dfly_stat st;
+		if (join_path2(rcbuf, sizeof(rcbuf), g_linux_root,
+		    "/etc/resolv.conf") == 0 &&
+		    dfly_syscall4(DFLY_SYS_fstatat, DFLY_AT_FDCWD,
+		    (uint64_t)(uintptr_t)rcbuf, (uint64_t)(uintptr_t)&st,
+		    0) != 0) {
+			k_strlcpy(out, "/etc/resolv.conf", outsz);
+			*result = out;
+			if (resolved_abs != NULL)
+				*resolved_abs = 1;
+			return 0;
+		}
+	}
+
+	if (join_path2(out, outsz, g_linux_root, res) < 0)
+		return -L_EINVAL;
+	*result = out;
+	if (resolved_abs != NULL)
+		*resolved_abs = 1;
+	return 0;
+}
+
+int
+resolve_guest_path(int64_t dfd, const char *path, char *buf, size_t bufsz,
+    int flags, const char **out_path, int *resolved_abs)
+{
+	if (resolved_abs != NULL)
+		*resolved_abs = 0;
+	*out_path = path;
+	if (path == NULL)
+		return 0;
+	if (g_chroot_mode) {
+		return resolve_chroot_path(dfd, path, buf, bufsz,
+		    (flags & RGP_NOFOLLOW) ? 0 : 1,
+		    (flags & RGP_WRITE) ? 0 : 1,
+		    out_path, resolved_abs);
+	}
+	if (path[0] != '/')
+		return 0;
+	if (flags & RGP_WRITE)
+		*out_path = resolve_linux_state_path(path, buf, bufsz);
+	else
+		*out_path = resolve_linux_path(path, buf, bufsz,
+		    (flags & RGP_NOFOLLOW) ? 1 : 0);
+	return 0;
+}
+
 int64_t
 handle_open(uint64_t path_ptr, uint64_t lflags, uint64_t mode)
 {
@@ -194,8 +442,22 @@ handle_open(uint64_t path_ptr, uint64_t lflags, uint64_t mode)
 	if (try_open_proc_virtual(path, lflags, &pfd))
 		return pfd;
 	char rbuf[512];
-	if ((!(lflags & L_O_CREAT) || is_linux_state_path(path)) && path[0] == '/')
+	if (g_chroot_mode) {
+		int rflags = (lflags & L_O_NOFOLLOW) ? RGP_NOFOLLOW : 0;
+		if ((lflags & (L_O_CREAT | L_O_EXCL)) == (L_O_CREAT | L_O_EXCL))
+			rflags |= RGP_WRITE | RGP_NOFOLLOW;
+		int rerr = resolve_guest_path(L_AT_FDCWD, path, rbuf,
+		    sizeof(rbuf), rflags, &path, NULL);
+		if (rerr < 0)
+			return rerr;
+		if (try_open_proc_self_fd(path, lflags, &pfd))
+			return pfd;
+		if (try_open_proc_virtual(path, lflags, &pfd))
+			return pfd;
+	} else if ((!(lflags & L_O_CREAT) || is_linux_state_path(path)) &&
+	    path[0] == '/') {
 		path = resolve_linux_path(path, rbuf, sizeof(rbuf), 0);
+	}
 	int64_t r = dfly_syscall3(DFLY_SYS_open,
 	    (uint64_t)(uintptr_t)path,
 	    linux_oflags_to_dfly(lflags), mode);
@@ -216,10 +478,28 @@ handle_openat(uint64_t dfd, uint64_t path_ptr, uint64_t lflags, uint64_t mode)
 	if (try_open_proc_virtual(path, lflags, &pfd))
 		return pfd;
 	char rbuf[512];
-	if ((!(lflags & L_O_CREAT) || is_linux_state_path(path)) && path[0] == '/')
+	uint64_t ddfd = trans_dirfd((int64_t)dfd);
+	if (g_chroot_mode) {
+		int rflags = (lflags & L_O_NOFOLLOW) ? RGP_NOFOLLOW : 0;
+		if ((lflags & (L_O_CREAT | L_O_EXCL)) == (L_O_CREAT | L_O_EXCL))
+			rflags |= RGP_WRITE | RGP_NOFOLLOW;
+		int rabs = 0;
+		int rerr = resolve_guest_path((int64_t)dfd, path, rbuf,
+		    sizeof(rbuf), rflags, &path, &rabs);
+		if (rerr < 0)
+			return rerr;
+		if (rabs)
+			ddfd = DFLY_AT_FDCWD;
+		if (try_open_proc_self_fd(path, lflags, &pfd))
+			return pfd;
+		if (try_open_proc_virtual(path, lflags, &pfd))
+			return pfd;
+	} else if ((!(lflags & L_O_CREAT) || is_linux_state_path(path)) &&
+	    path[0] == '/') {
 		path = resolve_linux_path(path, rbuf, sizeof(rbuf), 0);
+	}
 	int64_t r = dfly_syscall4(DFLY_SYS_openat,
-	    trans_dirfd((int64_t)dfd), (uint64_t)(uintptr_t)path,
+	    ddfd, (uint64_t)(uintptr_t)path,
 	    linux_oflags_to_dfly(lflags), mode);
 	if ((lflags & L_O_NOFOLLOW) && r == -31 /* EMLINK */)
 		return (lflags & L_O_PATH) ? -L_EOPNOTSUPP : -L_ELOOP;
@@ -261,8 +541,10 @@ handle_statfs(uint64_t path_ptr, uint64_t buf_ptr)
 		return -L_EFAULT;
 	const char *path = (const char *)(uintptr_t)path_ptr;
 	char rbuf[512];
-	if (path[0] == '/')
-		path = resolve_linux_path(path, rbuf, sizeof(rbuf), 0);
+	int rerr = resolve_guest_path(L_AT_FDCWD, path, rbuf, sizeof(rbuf),
+	    RGP_READ, &path, NULL);
+	if (rerr < 0)
+		return rerr;
 	struct dfly_statfs ds;
 	int64_t r = dfly_syscall2(DFLY_SYS_statfs,
 	    (uint64_t)(uintptr_t)path, (uint64_t)(uintptr_t)&ds);
@@ -370,15 +652,21 @@ handle_utimensat(uint64_t dfd, uint64_t path_ptr, uint64_t ts_ptr,
 		    dfly_syscall2(DFLY_SYS_futimens, dfd, arg_ts));
 	}
 	uint64_t dflags = 0;
-	if (lflags & L_AT_SYMLINK_NOFOLLOW)
+	int nofollow = (lflags & L_AT_SYMLINK_NOFOLLOW) ? 1 : 0;
+	if (nofollow)
 		dflags |= DFLY_AT_SYMLINK_NOFOLLOW;
 	const char *up = (const char *)(uintptr_t)path_ptr;
 	char rbuf[512];
-	if (up[0] == '/')
-		up = resolve_linux_state_path(up, rbuf, sizeof(rbuf));
+	uint64_t ddfd = trans_dirfd((int64_t)dfd);
+	int rabs = 0;
+	int rerr = resolve_guest_path((int64_t)dfd, up, rbuf, sizeof(rbuf),
+	    RGP_WRITE | (nofollow ? RGP_NOFOLLOW : 0), &up, &rabs);
+	if (rerr < 0)
+		return rerr;
+	if (rabs)
+		ddfd = DFLY_AT_FDCWD;
 	return bsd_neg_to_linux(dfly_syscall4(DFLY_SYS_utimensat,
-	    trans_dirfd((int64_t)dfd), (uint64_t)(uintptr_t)up,
-	    arg_ts, dflags));
+	    ddfd, (uint64_t)(uintptr_t)up, arg_ts, dflags));
 }
 
 int64_t
@@ -413,10 +701,31 @@ handle_newfstatat(uint64_t dfd, uint64_t path_ptr, uint64_t buf_ptr,
 	if (nofollow)
 		dflags |= DFLY_AT_SYMLINK_NOFOLLOW;
 	char rbuf[512];
-	if (path[0] == '/')
-		path = resolve_linux_path(path, rbuf, sizeof(rbuf), nofollow);
-	return handle_stat_common(DFLY_SYS_fstatat, trans_dirfd((int64_t)dfd),
+	uint64_t ddfd = trans_dirfd((int64_t)dfd);
+	int rabs = 0;
+	int rerr = resolve_guest_path((int64_t)dfd, path, rbuf, sizeof(rbuf),
+	    RGP_READ | (nofollow ? RGP_NOFOLLOW : 0), &path, &rabs);
+	if (rerr < 0)
+		return rerr;
+	if (rabs)
+		ddfd = DFLY_AT_FDCWD;
+	return handle_stat_common(DFLY_SYS_fstatat, ddfd,
 	    (uint64_t)(uintptr_t)path, buf_ptr, dflags, 1);
+}
+
+static int64_t
+copy_proc_self_exe(char *buf, uint64_t bufsiz)
+{
+	const char *src = g_guest_exe_path;
+	char stripped[512];
+	if (g_chroot_mode && strip_chroot_prefix(src, stripped, sizeof(stripped)))
+		src = stripped;
+	size_t n = k_strlen(src);
+	if (n > bufsiz)
+		n = bufsiz;
+	for (size_t i = 0; i < n; i++)
+		buf[i] = src[i];
+	return (int64_t)n;
 }
 
 int64_t
@@ -426,17 +735,13 @@ handle_readlink(uint64_t path_ptr, uint64_t buf_ptr, uint64_t bufsiz)
 	char *buf = (char *)(uintptr_t)buf_ptr;
 	if (path == NULL || buf == NULL)
 		return -L_EFAULT;
-	if (is_proc_self_exe(path)) {
-		size_t n = k_strlen(g_guest_exe_path);
-		if (n > bufsiz)
-			n = bufsiz;
-		for (size_t i = 0; i < n; i++)
-			buf[i] = g_guest_exe_path[i];
-		return (int64_t)n;
-	}
+	if (is_proc_self_exe(path))
+		return copy_proc_self_exe(buf, bufsiz);
 	char rbuf[512];
-	if (path[0] == '/')
-		path = resolve_linux_path(path, rbuf, sizeof(rbuf), 1);
+	int rerr = resolve_guest_path(L_AT_FDCWD, path, rbuf, sizeof(rbuf),
+	    RGP_READ | RGP_NOFOLLOW, &path, NULL);
+	if (rerr < 0)
+		return rerr;
 	return bsd_neg_to_linux(
 	    dfly_syscall3(DFLY_SYS_readlink, (uint64_t)(uintptr_t)path,
 	    buf_ptr, bufsiz));
@@ -450,20 +755,19 @@ handle_readlinkat(uint64_t dfd, uint64_t path_ptr, uint64_t buf_ptr,
 	char *buf = (char *)(uintptr_t)buf_ptr;
 	if (path == NULL || buf == NULL)
 		return -L_EFAULT;
-	if (is_proc_self_exe(path)) {
-		size_t n = k_strlen(g_guest_exe_path);
-		if (n > bufsiz)
-			n = bufsiz;
-		for (size_t i = 0; i < n; i++)
-			buf[i] = g_guest_exe_path[i];
-		return (int64_t)n;
-	}
+	if (is_proc_self_exe(path))
+		return copy_proc_self_exe(buf, bufsiz);
 	char rbuf[512];
-	if (path[0] == '/')
-		path = resolve_linux_path(path, rbuf, sizeof(rbuf), 1);
+	uint64_t ddfd = trans_dirfd((int64_t)dfd);
+	int rabs = 0;
+	int rerr = resolve_guest_path((int64_t)dfd, path, rbuf, sizeof(rbuf),
+	    RGP_READ | RGP_NOFOLLOW, &path, &rabs);
+	if (rerr < 0)
+		return rerr;
+	if (rabs)
+		ddfd = DFLY_AT_FDCWD;
 	return bsd_neg_to_linux(dfly_syscall4(DFLY_SYS_readlinkat,
-	    trans_dirfd((int64_t)dfd), (uint64_t)(uintptr_t)path,
-	    buf_ptr, bufsiz));
+	    ddfd, (uint64_t)(uintptr_t)path, buf_ptr, bufsiz));
 }
 
 static void

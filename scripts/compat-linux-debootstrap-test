@@ -12,48 +12,74 @@ if [ ! -x "$CL" ]; then
 	echo "error: compat-linux binary not found: $CL" >&2
 	exit 1
 fi
-if [ ! -f "$ROOT/usr/sbin/debootstrap" ] || [ ! -x "$ROOT/usr/bin/fakeroot-tcp" ]; then
-	echo "error: debootstrap/fakeroot-tcp missing in $ROOT" >&2
+if [ ! -f "$ROOT/usr/sbin/debootstrap" ] || [ ! -x "$ROOT/usr/bin/dash" ]; then
+	echo "error: debootstrap/dash missing in $ROOT" >&2
 	exit 1
 fi
 
-LIBFR="$ROOT/usr/lib/x86_64-linux-gnu/libfakeroot/libfakeroot-tcp.so"
 mkdir -p "$CACHE"
 TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/compat-linux-deboot.XXXXXX")
 trap 'rm -rf "$TMPDIR"' EXIT INT TERM
 
-# Line 544 of Debian bookworm's debootstrap hardcodes /usr/bin/dpkg.
-sed 's|/usr/bin/dpkg --print-architecture|dpkg --print-architecture|' \
-	"$ROOT/usr/sbin/debootstrap" > "$TMPDIR/debootstrap"
-chmod 755 "$TMPDIR/debootstrap"
+# Wrap in_target's "PATH=... eval ..." in a subshell because POSIX dash
+# persists assignments preceding the special builtin eval.
+mkdir -p "$TMPDIR/ds"
+ln -s "$ROOT/usr/share/debootstrap/scripts" "$TMPDIR/ds/scripts"
+python3 -c '
+import sys
+s = open(sys.argv[1]).read()
+s = s.replace(
+    "if ! PATH=/sbin:/usr/sbin:/bin:/usr/bin eval \"$CHROOT_CMD \\\"\\$@\\\"\" 2>/dev/null; then",
+    "if ! (PATH=/sbin:/usr/sbin:/bin:/usr/bin eval \"$CHROOT_CMD \\\"\\$@\\\"\") 2>/dev/null; then",
+).replace(
+    "if ! PATH=/sbin:/usr/sbin:/bin:/usr/bin eval \"$CHROOT_CMD \\\"\\$@\\\"\"; then",
+    "if ! (PATH=/sbin:/usr/sbin:/bin:/usr/bin eval \"$CHROOT_CMD \\\"\\$@\\\"\"); then",
+)
+assert s.count("(PATH=/sbin:/usr/sbin:/bin:/usr/bin eval ") == 2
+open(sys.argv[2], "w").write(s)
+' "$ROOT/usr/share/debootstrap/functions" "$TMPDIR/ds/functions"
 
-echo "=== debootstrap --foreign --variant=minbase (bookworm) ==="
-env -i PATH="$ROOT/usr/sbin:$ROOT/usr/bin:/usr/local/bin:/usr/bin:/bin" \
-	HOME="${HOME:-/}" DEBOOTSTRAP_DIR="$ROOT/usr/share/debootstrap" \
-	"$CL" -r "$ROOT" "$ROOT/bin/dash" "$ROOT/usr/bin/fakeroot-tcp" \
-	-l "$LIBFR" --faked "$ROOT/usr/bin/faked-tcp" \
-	"$ROOT/bin/dash" "$TMPDIR/debootstrap" \
-	--foreign --variant=minbase --arch=amd64 \
+echo "=== debootstrap --variant=minbase (bookworm, Stage 1 + Stage 2) ==="
+env -i PATH="$ROOT/usr/sbin:$ROOT/usr/bin:$ROOT/sbin:$ROOT/bin" \
+	HOME="${HOME:-/}" DEBOOTSTRAP_DIR="$TMPDIR/ds" \
+	"$CL" -r "$ROOT" -F "$ROOT/bin/dash" "$ROOT/usr/sbin/debootstrap" \
+	--variant=minbase --arch=amd64 \
 	--cache-dir="$CACHE" \
 	--keyring="$ROOT/usr/share/keyrings/debian-archive-keyring.gpg" \
 	bookworm "$TMPDIR/deb-root" "$MIRROR" >"$TMPDIR/deboot.out" 2>"$TMPDIR/deboot.err"
 
-if grep -q "UNIMPLEMENTED" "$TMPDIR/deboot.err" "$TMPDIR/deboot.out"; then
+grep -q "I: Base system installed successfully." "$TMPDIR/deboot.out"
+if grep -q "Failure while configuring" "$TMPDIR/deboot.out"; then
+	echo "FAIL: package configure retried/failed during debootstrap" >&2
+	cat "$TMPDIR/deboot.out" >&2
+	exit 1
+fi
+if grep -q "UNIMPLEMENTED" "$TMPDIR/deboot.err" "$TMPDIR/deboot.out" \
+	"$TMPDIR/deb-root/var/log/bootstrap.log"; then
 	echo "FAIL: UNIMPLEMENTED syscall during debootstrap" >&2
-	grep "UNIMPLEMENTED" "$TMPDIR/deboot.err" "$TMPDIR/deboot.out" >&2
+	grep "UNIMPLEMENTED" "$TMPDIR/deboot.err" "$TMPDIR/deboot.out" \
+		"$TMPDIR/deb-root/var/log/bootstrap.log" >&2
 	exit 1
 fi
 
-echo "=== boot freshly debootstrapped root ==="
-out=$(env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="${HOME:-/}" \
-	"$CL" -r "$TMPDIR/deb-root" "$TMPDIR/deb-root/bin/dash" -c 'echo DEBOOTSTRAP_BOOT_OK' 2>"$TMPDIR/boot.err")
-[ "$out" = "DEBOOTSTRAP_BOOT_OK" ]
-env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="${HOME:-/}" \
-	"$CL" -r "$TMPDIR/deb-root" "$TMPDIR/deb-root/usr/bin/dpkg" --version >"$TMPDIR/dpkg.out" 2>>"$TMPDIR/boot.err"
-grep -q "Debian 'dpkg'" "$TMPDIR/dpkg.out"
-env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="${HOME:-/}" \
-	"$CL" -r "$TMPDIR/deb-root" "$TMPDIR/deb-root/usr/bin/apt-get" --version >"$TMPDIR/apt.out" 2>>"$TMPDIR/boot.err"
-grep -q "^apt " "$TMPDIR/apt.out"
+echo "=== boot into virtual chroot and verify dpkg + apt ==="
+env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root \
+	"$CL" -C "$TMPDIR/deb-root" -F /bin/sh -c 'set -eu
+test -z "$(dpkg --audit)"
+pkgcnt=$(dpkg-query -W -f="\${Status}\n" | grep -c "^install ok installed$")
+[ "$pkgcnt" -ge 70 ]
+badcnt=$(dpkg-query -W -f="\${Status}\n" | grep -vc "^install ok installed$" || true)
+[ "$badcnt" -eq 0 ]
+echo "dpkg ok: $pkgcnt packages installed"
+test -s /etc/ld.so.cache
+test -s /etc/ssl/certs/ca-certificates.crt
+apt-get check >/dev/null
+apt-get update >/dev/null
+DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends hello >/dev/null
+hello_out=$(/usr/bin/hello)
+[ "$hello_out" = "Hello, world!" ]
+echo "apt-get install hello ok: $hello_out"
+' 2>"$TMPDIR/boot.err"
 
 if grep -q "UNIMPLEMENTED" "$TMPDIR/boot.err"; then
 	echo "FAIL: UNIMPLEMENTED syscall while booting debootstrapped root" >&2
