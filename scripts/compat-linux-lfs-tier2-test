@@ -1,0 +1,254 @@
+#!/bin/sh
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPO_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+CL="${COMPAT_LINUX_BIN:-$REPO_DIR/build/compat-linux}"
+ROOT="${1:-$REPO_DIR/build/toolchain-root}"
+CACHE="$REPO_DIR/build/lfs-cache"
+GUEST_PATH="$ROOT/usr/bin:$ROOT/bin"
+CACERT="/etc/ssl/cert.pem"
+
+CU_VER="9.5"
+CU_TAR="$CACHE/coreutils-${CU_VER}.tar.xz"
+CU_URL="https://ftp.gnu.org/gnu/coreutils/coreutils-${CU_VER}.tar.xz"
+
+BU_VER="2.42"
+BU_TAR="$CACHE/binutils-${BU_VER}.tar.xz"
+BU_URL="https://ftp.gnu.org/gnu/binutils/binutils-${BU_VER}.tar.xz"
+
+if [ ! -x "$CL" ]; then
+	echo "error: compat-linux binary not found: $CL" >&2
+	exit 1
+fi
+if [ ! -x "$ROOT/usr/bin/gcc" ] || [ ! -x "$ROOT/usr/bin/make" ]; then
+	echo "error: gcc/make missing in $ROOT" >&2
+	exit 1
+fi
+
+NJOBS=4
+if [ -x /sbin/sysctl ]; then
+	ncpu=$(/sbin/sysctl -n hw.ncpu 2>/dev/null || echo 4)
+	case "$ncpu" in
+	''|*[!0-9]*) NJOBS=4 ;;
+	*)
+		NJOBS="$ncpu"
+		if [ "$NJOBS" -gt 8 ]; then
+			NJOBS=8
+		elif [ "$NJOBS" -lt 1 ]; then
+			NJOBS=1
+		fi
+		;;
+	esac
+fi
+
+download_if_missing() {
+	url="$1"
+	dest="$2"
+	if [ -f "$dest" ]; then
+		return 0
+	fi
+	if command -v curl >/dev/null 2>&1; then
+		if [ -f "$CACERT" ]; then
+			curl --cacert "$CACERT" -fsSL -o "$dest.part" "$url"
+		else
+			curl -fsSL -o "$dest.part" "$url"
+		fi
+		mv "$dest.part" "$dest"
+	elif command -v fetch >/dev/null 2>&1; then
+		fetch -o "$dest.part" "$url"
+		mv "$dest.part" "$dest"
+	else
+		echo "error: neither curl nor fetch available to download $url" >&2
+		exit 1
+	fi
+}
+
+mkdir -p "$CACHE"
+download_if_missing "$CU_URL" "$CU_TAR"
+download_if_missing "$BU_URL" "$BU_TAR"
+
+TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/compat-linux-lfs2.XXXXXX")
+trap 'rm -rf "$TMPDIR"' EXIT INT TERM
+
+run_cl() {
+	step_out="$1"
+	step_err="$2"
+	shift 2
+	if ! env -i PATH="$GUEST_PATH" HOME="${HOME:-/}" LC_ALL=C \
+		"$CL" -r "$ROOT" "$@" >"$step_out" 2>"$step_err"; then
+		echo "FAIL: $*" >&2
+		echo "--- stderr (tail) ---" >&2
+		tail -n 60 "$step_err" >&2
+		echo "--- stdout (tail) ---" >&2
+		tail -n 40 "$step_out" >&2
+		exit 1
+	fi
+	if grep -q "UNIMPLEMENTED" "$step_err" "$step_out"; then
+		echo "FAIL: UNIMPLEMENTED syscall during: $*" >&2
+		grep "UNIMPLEMENTED" "$step_err" "$step_out" >&2
+		exit 1
+	fi
+}
+
+echo "=== LFS Tier 2a: coreutils-${CU_VER} (-j${NJOBS}) ==="
+tar -xf "$CU_TAR" -C "$TMPDIR"
+CU_SRC="$TMPDIR/coreutils-${CU_VER}"
+CU_INST="$TMPDIR/cu-inst"
+(
+	cd "$CU_SRC"
+	run_cl "$TMPDIR/cu-conf.out" "$TMPDIR/cu-conf.err" \
+		"$ROOT/bin/sh" ./configure --prefix="$CU_INST" \
+		--enable-no-install-program=kill,uptime
+	run_cl "$TMPDIR/cu-make.out" "$TMPDIR/cu-make.err" \
+		"$ROOT/usr/bin/make" -j"$NJOBS"
+	run_cl "$TMPDIR/cu-inst.out" "$TMPDIR/cu-inst.err" \
+		"$ROOT/usr/bin/make" install
+)
+grep -q 'checking build system type... x86_64-pc-linux-gnu' "$TMPDIR/cu-conf.out"
+grep -q 'checking host system type... x86_64-pc-linux-gnu' "$TMPDIR/cu-conf.out"
+if grep -q 'libc\.so\.8' "$CU_SRC/config.log"; then
+	echo "FAIL: host libc.so.8 leaked into coreutils config.log" >&2
+	grep 'libc\.so\.8' "$CU_SRC/config.log" | head -n 10 >&2
+	exit 1
+fi
+run_cl "$TMPDIR/cu-elf.out" "$TMPDIR/cu-elf.err" \
+	"$ROOT/usr/bin/readelf" -l "$CU_INST/bin/ls"
+grep -q 'ld-linux-x86-64.so.2' "$TMPDIR/cu-elf.out"
+
+# Smoke tests on freshly built coreutils-9.5
+TESTD="$TMPDIR/cu-smoke"
+mkdir -p "$TESTD"
+printf 'c\na\nb\na\n' > "$TESTD/in.txt"
+run_cl "$TMPDIR/cu-s.out" "$TMPDIR/cu-s.err" "$CU_INST/bin/uname" -s
+[ "$(cat "$TMPDIR/cu-s.out")" = "Linux" ]
+run_cl "$TMPDIR/cu-s.out" "$TMPDIR/cu-s.err" "$CU_INST/bin/cp" "$TESTD/in.txt" "$TESTD/cp.txt"
+run_cl "$TMPDIR/cu-s.out" "$TMPDIR/cu-s.err" "$CU_INST/bin/mv" "$TESTD/cp.txt" "$TESTD/mv.txt"
+run_cl "$TMPDIR/cu-s.out" "$TMPDIR/cu-s.err" "$CU_INST/bin/cat" "$TESTD/mv.txt"
+[ "$(tr '\n' ' ' < "$TMPDIR/cu-s.out")" = "c a b a " ]
+run_cl "$TMPDIR/cu-s.out" "$TMPDIR/cu-s.err" "$CU_INST/bin/sort" -u "$TESTD/mv.txt"
+[ "$(tr '\n' ',' < "$TMPDIR/cu-s.out")" = "a,b,c," ]
+run_cl "$TMPDIR/cu-s.out" "$TMPDIR/cu-s.err" "$CU_INST/bin/wc" -l "$TESTD/mv.txt"
+[ "$(cut -d' ' -f1 "$TMPDIR/cu-s.out")" = "4" ]
+run_cl "$TMPDIR/cu-s.out" "$TMPDIR/cu-s.err" "$CU_INST/bin/head" -n 2 "$TESTD/mv.txt"
+[ "$(tr '\n' ',' < "$TMPDIR/cu-s.out")" = "c,a," ]
+run_cl "$TMPDIR/cu-s.out" "$TMPDIR/cu-s.err" "$CU_INST/bin/tail" -n 2 "$TESTD/mv.txt"
+[ "$(tr '\n' ',' < "$TMPDIR/cu-s.out")" = "b,a," ]
+run_cl "$TMPDIR/cu-s.out" "$TMPDIR/cu-s.err" "$CU_INST/bin/seq" 1 4
+[ "$(tr '\n' ',' < "$TMPDIR/cu-s.out")" = "1,2,3,4," ]
+run_cl "$TMPDIR/cu-s.out" "$TMPDIR/cu-s.err" \
+	"$ROOT/bin/sh" -c "printf 'abc\n' | '$CU_INST/bin/tr' 'a-z' 'A-Z'"
+[ "$(cat "$TMPDIR/cu-s.out")" = "ABC" ]
+run_cl "$TMPDIR/cu-s.out" "$TMPDIR/cu-s.err" "$CU_INST/bin/ls" -la "$TESTD"
+run_cl "$TMPDIR/cu-s.out" "$TMPDIR/cu-s.err" "$CU_INST/bin/stat" -c '%F' "$TESTD/mv.txt"
+[ "$(cat "$TMPDIR/cu-s.out")" = "regular file" ]
+run_cl "$TMPDIR/cu-s.out" "$TMPDIR/cu-s.err" "$CU_INST/bin/sha256sum" "$TESTD/mv.txt"
+sha=$(cut -d' ' -f1 "$TMPDIR/cu-s.out")
+[ "${#sha}" -eq 64 ]
+run_cl "$TMPDIR/cu-s.out" "$TMPDIR/cu-s.err" \
+	"$CU_INST/bin/dd" if="$TESTD/mv.txt" of="$TESTD/dd.txt" bs=4 status=none
+run_cl "$TMPDIR/cu-s.out" "$TMPDIR/cu-s.err" "$CU_INST/bin/sha256sum" "$TESTD/dd.txt"
+[ "$(cut -d' ' -f1 "$TMPDIR/cu-s.out")" = "$sha" ]
+run_cl "$TMPDIR/cu-s.out" "$TMPDIR/cu-s.err" \
+	"$CU_INST/bin/env" FOO=bar "$CU_INST/bin/printenv" FOO
+[ "$(cat "$TMPDIR/cu-s.out")" = "bar" ]
+run_cl "$TMPDIR/cu-s.out" "$TMPDIR/cu-s.err" "$CU_INST/bin/rm" -f "$TESTD/dd.txt"
+[ ! -e "$TESTD/dd.txt" ]
+echo "coreutils-${CU_VER} PASS"
+
+echo "=== LFS Tier 2b: binutils-${BU_VER} (-j${NJOBS}) ==="
+tar -xf "$BU_TAR" -C "$TMPDIR"
+BU_SRC="$TMPDIR/binutils-${BU_VER}"
+BU_BLD="$TMPDIR/bu-build"
+BU_INST="$TMPDIR/bu-inst"
+mkdir -p "$BU_BLD"
+(
+	cd "$BU_BLD"
+	run_cl "$TMPDIR/bu-conf.out" "$TMPDIR/bu-conf.err" \
+		"$ROOT/bin/sh" "$BU_SRC/configure" --prefix="$BU_INST" \
+		--disable-nls --disable-werror --disable-gprofng --disable-gdb \
+		--with-system-zlib=no MAKEINFO=true
+	run_cl "$TMPDIR/bu-make.out" "$TMPDIR/bu-make.err" \
+		"$ROOT/usr/bin/make" -j"$NJOBS" MAKEINFO=true
+	run_cl "$TMPDIR/bu-inst.out" "$TMPDIR/bu-inst.err" \
+		"$ROOT/usr/bin/make" install MAKEINFO=true
+)
+grep -q 'checking build system type... x86_64-pc-linux-gnu' "$TMPDIR/bu-conf.out"
+grep -q 'checking host system type... x86_64-pc-linux-gnu' "$TMPDIR/bu-conf.out"
+if grep -rn 'libc\.so\.8' "$BU_BLD" --include=config.log >/dev/null 2>&1; then
+	echo "FAIL: host libc.so.8 leaked into binutils config.log" >&2
+	grep -rn 'libc\.so\.8' "$BU_BLD" --include=config.log | head -n 10 >&2
+	exit 1
+fi
+run_cl "$TMPDIR/bu-elf-ld.out" "$TMPDIR/bu-elf-ld.err" \
+	"$ROOT/usr/bin/readelf" -l "$BU_INST/bin/ld"
+grep -q 'ld-linux-x86-64.so.2' "$TMPDIR/bu-elf-ld.out"
+run_cl "$TMPDIR/bu-elf-as.out" "$TMPDIR/bu-elf-as.err" \
+	"$ROOT/usr/bin/readelf" -l "$BU_INST/bin/as"
+grep -q 'ld-linux-x86-64.so.2' "$TMPDIR/bu-elf-as.out"
+
+run_cl "$TMPDIR/bu-asv.out" "$TMPDIR/bu-asv.err" "$BU_INST/bin/as" --version
+grep -q "GNU assembler.*${BU_VER}" "$TMPDIR/bu-asv.out"
+run_cl "$TMPDIR/bu-ldv.out" "$TMPDIR/bu-ldv.err" "$BU_INST/bin/ld" --version
+grep -q "GNU ld.*${BU_VER}" "$TMPDIR/bu-ldv.out"
+
+# Standalone binutils-2.42 self-hosting test
+cat > "$TMPDIR/bu_hello.s" <<'EOF'
+.section .rodata
+msg:
+	.ascii "hello from binutils 2.42\n"
+	len = . - msg
+.section .text
+.globl _start
+_start:
+	mov $1, %rax
+	mov $1, %rdi
+	lea msg(%rip), %rsi
+	mov $len, %rdx
+	syscall
+	mov $231, %rax
+	xor %rdi, %rdi
+	syscall
+EOF
+run_cl "$TMPDIR/bu-s.out" "$TMPDIR/bu-s.err" "$BU_INST/bin/as" "$TMPDIR/bu_hello.s" -o "$TMPDIR/bu_hello.o"
+run_cl "$TMPDIR/bu-s.out" "$TMPDIR/bu-s.err" "$BU_INST/bin/ar" rcs "$TMPDIR/libbu.a" "$TMPDIR/bu_hello.o"
+run_cl "$TMPDIR/bu-s.out" "$TMPDIR/bu-s.err" "$BU_INST/bin/ranlib" "$TMPDIR/libbu.a"
+run_cl "$TMPDIR/bu-s.out" "$TMPDIR/bu-s.err" "$BU_INST/bin/ld" "$TMPDIR/bu_hello.o" -o "$TMPDIR/bu_hello"
+run_cl "$TMPDIR/bu-s.out" "$TMPDIR/bu-s.err" "$BU_INST/bin/nm" "$TMPDIR/bu_hello.o"
+grep -q ' _start$' "$TMPDIR/bu-s.out"
+run_cl "$TMPDIR/bu-s.out" "$TMPDIR/bu-s.err" "$BU_INST/bin/objdump" -d "$TMPDIR/bu_hello"
+grep -q '<_start>:' "$TMPDIR/bu-s.out"
+run_cl "$TMPDIR/bu-s.out" "$TMPDIR/bu-s.err" "$BU_INST/bin/readelf" -h "$TMPDIR/bu_hello"
+grep -q 'ELF64' "$TMPDIR/bu-s.out"
+run_cl "$TMPDIR/bu-s.out" "$TMPDIR/bu-s.err" "$BU_INST/bin/strip" "$TMPDIR/bu_hello"
+run_cl "$TMPDIR/bu-s.out" "$TMPDIR/bu-s.err" "$TMPDIR/bu_hello"
+[ "$(cat "$TMPDIR/bu-s.out")" = "hello from binutils 2.42" ]
+
+# Drive freshly built binutils-2.42 as/ld from gcc (-lm -lpthread)
+cat > "$TMPDIR/bu_c.c" <<'EOF'
+#include <math.h>
+#include <pthread.h>
+#include <stdio.h>
+static double g_val = 0.0;
+static void *fn(void *arg) {
+	(void)arg;
+	g_val = sqrt(16.0) + 38.0;
+	return NULL;
+}
+int main(void) {
+	pthread_t th;
+	if (pthread_create(&th, NULL, fn, NULL) != 0)
+		return 1;
+	pthread_join(th, NULL);
+	printf("gcc+binutils242=%d\n", (int)g_val);
+	return 0;
+}
+EOF
+run_cl "$TMPDIR/bu-gcc.out" "$TMPDIR/bu-gcc.err" \
+	"$ROOT/usr/bin/gcc" -B"$BU_INST/bin" -v "$TMPDIR/bu_c.c" -lm -lpthread -o "$TMPDIR/bu_c"
+grep -q "GNU assembler version ${BU_VER}" "$TMPDIR/bu-gcc.err"
+run_cl "$TMPDIR/bu-c.out" "$TMPDIR/bu-c.err" "$TMPDIR/bu_c"
+[ "$(cat "$TMPDIR/bu-c.out")" = "gcc+binutils242=42" ]
+echo "binutils-${BU_VER} PASS"
+
+echo "LFS_TIER2_TEST_PASS"

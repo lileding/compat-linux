@@ -117,8 +117,14 @@ is_linux_state_path(const char *p)
 static int
 is_strict_linux_sysroot_path(const char *p)
 {
-	return path_in_tree(p, "/usr/include") ||
-	       path_in_tree(p, "/usr/lib/gcc") ||
+	return path_in_tree(p, "/lib") ||
+	       path_in_tree(p, "/lib64") ||
+	       path_in_tree(p, "/usr/lib") ||
+	       path_in_tree(p, "/usr/lib64") ||
+	       path_in_tree(p, "/usr/include") ||
+	       path_in_tree(p, "/usr/local/lib") ||
+	       path_in_tree(p, "/usr/local/lib64") ||
+	       path_in_tree(p, "/usr/local/include") ||
 	       is_linux_state_path(p);
 }
 
@@ -132,15 +138,10 @@ is_linux_sysroot_path(const char *p)
 	if (is_host_only_etc(p))
 		return 0;
 
-	return path_in_tree(p, "/lib") ||
-	       path_in_tree(p, "/lib64") ||
-	       path_in_tree(p, "/usr/lib") ||
-	       path_in_tree(p, "/usr/lib64") ||
-	       path_in_tree(p, "/usr/include") ||
+	return is_strict_linux_sysroot_path(p) ||
 	       path_in_tree(p, "/usr/libexec") ||
 	       path_in_tree(p, "/etc") ||
-	       path_in_tree(p, "/usr/share") ||
-	       is_linux_state_path(p);
+	       path_in_tree(p, "/usr/share");
 }
 
 const char *
