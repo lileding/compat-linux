@@ -1,0 +1,633 @@
+#include "translator.h"
+
+int
+linux_rlimit_to_dfly(uint64_t lres, uint64_t *dres)
+{
+	switch (lres) {
+	case 0: *dres = DFLY_RLIMIT_CPU; return 0;
+	case 1: *dres = DFLY_RLIMIT_FSIZE; return 0;
+	case 2: *dres = DFLY_RLIMIT_DATA; return 0;
+	case 3: *dres = DFLY_RLIMIT_STACK; return 0;
+	case 4: *dres = DFLY_RLIMIT_CORE; return 0;
+	case 5: *dres = DFLY_RLIMIT_RSS; return 0;
+	case 6: *dres = DFLY_RLIMIT_NPROC; return 0;
+	case 7: *dres = DFLY_RLIMIT_NOFILE; return 0;
+	case 8: *dres = DFLY_RLIMIT_MEMLOCK; return 0;
+	case 9: *dres = DFLY_RLIMIT_AS; return 0;
+	default: return -L_EINVAL;
+	}
+}
+
+int64_t
+handle_prlimit64(uint64_t pid, uint64_t lres, uint64_t new_ptr, uint64_t old_ptr)
+{
+	if (pid != 0) {
+		int64_t self_pid = dfly_syscall0(DFLY_SYS_getpid);
+		if ((int64_t)(int32_t)pid != self_pid)
+			return -L_ESRCH;
+	}
+	uint64_t dres = 0;
+	if (linux_rlimit_to_dfly(lres, &dres) < 0)
+		return -L_EINVAL;
+	if (old_ptr != 0) {
+		int64_t r = dfly_syscall2(DFLY_SYS_getrlimit, dres, old_ptr);
+		if (r < 0)
+			return bsd_neg_to_linux(r);
+	}
+	if (new_ptr != 0) {
+		int64_t r = dfly_syscall2(DFLY_SYS_setrlimit, dres, new_ptr);
+		if (r < 0)
+			return bsd_neg_to_linux(r);
+	}
+	return 0;
+}
+
+int64_t
+handle_prctl(uint64_t opt, uint64_t arg2)
+{
+	switch (opt) {
+	case L_PR_SET_PDEATHSIG:
+	case L_PR_SET_DUMPABLE:
+	case L_PR_SET_NAME:
+	case L_PR_SET_NO_NEW_PRIVS:
+	case L_PR_SET_VMA:
+		return 0;
+	case L_PR_GET_DUMPABLE:
+		return 1;
+	case L_PR_GET_NAME:
+		if (arg2 == 0)
+			return -L_EFAULT;
+		k_strlcpy((char *)(uintptr_t)arg2, "antigravity", 16);
+		return 0;
+	default:
+		return -L_EINVAL;
+	}
+}
+
+int64_t
+handle_futex(uint64_t uaddr, uint64_t op, uint64_t val, uint64_t timeout_ptr)
+{
+	uint64_t cmd = op & 0x7fULL;
+	if (cmd == L_FUTEX_WAIT || cmd == L_FUTEX_WAIT_BITSET) {
+		if (timeout_ptr == 0) {
+			for (;;) {
+				int64_t r = dfly_syscall3(DFLY_SYS_umtx_sleep,
+				    uaddr, val, 0);
+				if (r == 0)
+					return 0;
+				if (r == -16)
+					return -L_EAGAIN;
+				if (r == -35)
+					continue;
+				return bsd_neg_to_linux(r);
+			}
+		} else {
+			const struct linux_timespec *ts =
+			    (const struct linux_timespec *)(uintptr_t)timeout_ptr;
+			if (ts->tv_sec < 0 || ts->tv_nsec < 0 ||
+			    ts->tv_nsec >= 1000000000LL)
+				return -L_EINVAL;
+			uint64_t us = (uint64_t)ts->tv_sec * 1000000ULL +
+			    (uint64_t)(ts->tv_nsec + 999LL) / 1000ULL;
+			if (us == 0 && (ts->tv_sec > 0 || ts->tv_nsec > 0))
+				us = 1;
+			if (us > 1000000ULL)
+				us = 1000000ULL;
+			if (us == 0)
+				us = 1;
+			int64_t r = dfly_syscall3(DFLY_SYS_umtx_sleep,
+			    uaddr, val, us);
+			if (r == 0)
+				return 0;
+			if (r == -16)
+				return -L_EAGAIN;
+			if (r == -35)
+				return -L_ETIMEDOUT;
+			return bsd_neg_to_linux(r);
+		}
+	} else if (cmd == L_FUTEX_WAKE || cmd == L_FUTEX_WAKE_BITSET) {
+		int64_t r = dfly_syscall2(DFLY_SYS_umtx_wakeup, uaddr, val);
+		if (r < 0)
+			return bsd_neg_to_linux(r);
+		return 0;
+	}
+	return -L_ENOSYS;
+}
+
+static void
+clone_child_entry(void *arg)
+{
+	struct clone_boot_ctx *ctx = (struct clone_boot_ctx *)arg;
+	struct host_tls *htls = ctx->htls;
+
+	htls->in_translator = 1;
+	dfly_set_tls_area(1, htls, -1);
+	{
+		struct dfly_stack_t hss;
+		k_bzero(&hss, sizeof(hss));
+		hss.ss_sp = (void *)((uintptr_t)htls + 4096ULL);
+		hss.ss_size = 16384ULL;
+		hss.ss_flags = 0;
+		dfly_syscall2(DFLY_SYS_sigaltstack, (uint64_t)(uintptr_t)&hss, 0);
+	}
+
+	if ((ctx->flags & L_CLONE_SETTLS) && ctx->newtls != 0) {
+		dfly_set_tls_area(0, (void *)(uintptr_t)ctx->newtls, -1);
+		htls->guest_fsbase = ctx->newtls;
+	}
+	if ((ctx->flags & L_CLONE_CHILD_SETTID) && ctx->child_tid_ptr != 0) {
+		int32_t tid = (int32_t)dfly_syscall0(DFLY_SYS_lwp_gettid);
+		*(volatile int32_t *)(uintptr_t)ctx->child_tid_ptr = tid;
+	}
+	if (ctx->flags & L_CLONE_CHILD_CLEARTID) {
+		htls->clear_child_tid = ctx->child_tid_ptr;
+	}
+
+	sud_resume_uframe(&ctx->uf);
+}
+
+int64_t
+handle_process_fork(struct sud_uframe *uf, uint64_t flags, uint64_t child_stack,
+    uint64_t parent_tid, uint64_t child_tid, uint64_t newtls)
+{
+	int64_t pid = dfly_syscall0(DFLY_SYS_fork);
+	if (pid < 0)
+		return bsd_neg_to_linux(pid);
+	if (pid > 0) {
+		if ((flags & L_CLONE_PARENT_SETTID) && parent_tid != 0)
+			*(int32_t *)(uintptr_t)parent_tid = (int32_t)pid;
+		return pid;
+	}
+	/* Child process */
+	tr_brk_reset_lock();
+	tr_fd_reset_locks_after_fork();
+	if (child_stack != 0)
+		uf->rsp = child_stack;
+	if ((flags & L_CLONE_SETTLS) && newtls != 0) {
+		dfly_set_tls_area(0, (void *)(uintptr_t)newtls, -1);
+		__asm__ __volatile__("movq %0, %%gs:16" : : "r"(newtls));
+	}
+	if ((flags & L_CLONE_CHILD_SETTID) && child_tid != 0) {
+		int32_t cpid = (int32_t)dfly_syscall0(DFLY_SYS_getpid);
+		*(int32_t *)(uintptr_t)child_tid = cpid;
+	}
+	if (flags & L_CLONE_CHILD_CLEARTID) {
+		__asm__ __volatile__("movq %0, %%gs:32" : : "r"(child_tid));
+	}
+	return 0;
+}
+
+static int
+is_linux_elf_binary(const char *path)
+{
+	int64_t fd = dfly_syscall3(DFLY_SYS_open, (uint64_t)(uintptr_t)path,
+	    DFLY_O_RDONLY | DFLY_O_CLOEXEC, 0);
+	if (fd < 0)
+		return 0;
+
+	uint8_t eh[64];
+	int64_t n = dfly_syscall3(DFLY_SYS_read, (uint64_t)fd,
+	    (uint64_t)(uintptr_t)eh, sizeof(eh));
+	if (n != 64 || eh[0] != 0x7f || eh[1] != 'E' ||
+	    eh[2] != 'L' || eh[3] != 'F' || eh[4] != 2) {
+		dfly_syscall1(DFLY_SYS_close, (uint64_t)fd);
+		return 0;
+	}
+	uint16_t e_machine = 0;
+	k_memcpy(&e_machine, eh + 18, 2);
+	if (e_machine != 62) {
+		dfly_syscall1(DFLY_SYS_close, (uint64_t)fd);
+		return 0;
+	}
+	if (eh[7] == 3) { /* ELFOSABI_LINUX */
+		dfly_syscall1(DFLY_SYS_close, (uint64_t)fd);
+		return 1;
+	}
+	if (eh[7] == 9) { /* ELFOSABI_FREEBSD */
+		dfly_syscall1(DFLY_SYS_close, (uint64_t)fd);
+		return 0;
+	}
+
+	uint64_t e_phoff = 0;
+	uint16_t e_phentsize = 0;
+	uint16_t e_phnum = 0;
+	k_memcpy(&e_phoff, eh + 32, 8);
+	k_memcpy(&e_phentsize, eh + 54, 2);
+	k_memcpy(&e_phnum, eh + 56, 2);
+
+	int is_linux = 1;
+	if (e_phentsize == 56 && e_phnum > 0) {
+		uint16_t nph = (e_phnum > 32) ? 32 : e_phnum;
+		uint8_t phbuf[32 * 56];
+		int64_t pr = dfly_syscall5(DFLY_SYS_extpread, (uint64_t)fd,
+		    (uint64_t)(uintptr_t)phbuf, (uint64_t)nph * 56ULL,
+		    0, e_phoff);
+		if (pr > 0) {
+			uint16_t got = (uint16_t)(pr / 56);
+			for (uint16_t i = 0; i < got; i++) {
+				const uint8_t *ph = phbuf + (size_t)i * 56;
+				uint32_t ptype = 0;
+				uint64_t poff = 0, pfilesz = 0;
+				k_memcpy(&ptype, ph + 0, 4);
+				k_memcpy(&poff, ph + 8, 8);
+				k_memcpy(&pfilesz, ph + 32, 8);
+				if (ptype == 3 && pfilesz > 0) { /* PT_INTERP */
+					uint8_t ibuf[64];
+					size_t rsz = (pfilesz > 64) ? 64 : (size_t)pfilesz;
+					int64_t ir = dfly_syscall5(DFLY_SYS_extpread,
+					    (uint64_t)fd, (uint64_t)(uintptr_t)ibuf,
+					    rsz, 0, poff);
+					if (ir > 0) {
+						if (k_memmem(ibuf, (size_t)ir, "ld-elf", 6)) {
+							is_linux = 0;
+							break;
+						}
+						if (k_memmem(ibuf, (size_t)ir, "ld-linux", 8) ||
+						    k_memmem(ibuf, (size_t)ir, "ld-musl", 7)) {
+							is_linux = 1;
+							break;
+						}
+					}
+				} else if (ptype == 4 && pfilesz > 0) { /* PT_NOTE */
+					uint8_t nbuf[256];
+					size_t rsz = (pfilesz > 256) ? 256 : (size_t)pfilesz;
+					int64_t nr = dfly_syscall5(DFLY_SYS_extpread,
+					    (uint64_t)fd, (uint64_t)(uintptr_t)nbuf,
+					    rsz, 0, poff);
+					if (nr > 0 &&
+					    k_memmem(nbuf, (size_t)nr, "DragonFly", 9)) {
+						is_linux = 0;
+						break;
+					}
+				}
+			}
+		}
+	}
+	dfly_syscall1(DFLY_SYS_close, (uint64_t)fd);
+	return is_linux;
+}
+
+static int
+append_loader_argv(const char **dst, int max, const char *argv0)
+{
+	int idx = 0;
+	dst[idx++] = g_loader_path;
+	if (g_linux_root[0] != 0 &&
+	    !k_streq(g_linux_root, "/compat/linux") && idx + 2 < max) {
+		dst[idx++] = "-r";
+		dst[idx++] = g_linux_root;
+	}
+	if (argv0 != NULL && argv0[0] != 0 && idx + 2 < max) {
+		dst[idx++] = "-a";
+		dst[idx++] = argv0;
+	}
+	if (g_trace_syscalls && idx + 1 < max)
+		dst[idx++] = "-t";
+	if (idx + 1 < max)
+		dst[idx++] = "--";
+	return idx;
+}
+
+static int64_t
+exec_with_loader(const char *arg1, const char *arg2, const char *arg3,
+    const char *argv0, uint64_t orig_argv_ptr, uint64_t envp_ptr)
+{
+	const char *const *orig = (const char *const *)(uintptr_t)orig_argv_ptr;
+	size_t orig_extra = 0;
+	if (orig != NULL && orig[0] != NULL) {
+		while (orig[1 + orig_extra] != NULL)
+			orig_extra++;
+	}
+
+	/* loader + optional "-r root" + optional "-a argv0" + optional "-t" + "--" + up to 3 prefix args + orig[1..] + NULL */
+	size_t need = 7 + 3 + orig_extra + 1;
+	const char *stack_argv[256];
+	const char **new_argv = stack_argv;
+	size_t map_sz = 0;
+
+	if (need > 256) {
+		map_sz = ((need * sizeof(const char *)) + 4095ULL) & ~4095ULL;
+		int64_t mr = dfly_syscall7(DFLY_SYS_mmap, 0, map_sz,
+		    0x3 /* RW */, DFLY_MAP_PRIVATE | DFLY_MAP_ANON,
+		    (uint64_t)-1, 0, 0);
+		if (mr < 0)
+			return bsd_neg_to_linux(mr);
+		new_argv = (const char **)(uintptr_t)mr;
+	}
+
+	int max = (map_sz > 0) ? (int)(map_sz / sizeof(const char *)) - 1 : 255;
+	int idx = append_loader_argv(new_argv, max, argv0);
+	if (arg1 != NULL && idx < max)
+		new_argv[idx++] = arg1;
+	if (arg2 != NULL && idx < max)
+		new_argv[idx++] = arg2;
+	if (arg3 != NULL && idx < max)
+		new_argv[idx++] = arg3;
+	for (size_t i = 0; i < orig_extra && idx < max; i++)
+		new_argv[idx++] = orig[1 + i];
+	new_argv[idx] = NULL;
+
+	int64_t r = bsd_neg_to_linux(dfly_syscall3(DFLY_SYS_execve,
+	    (uint64_t)(uintptr_t)g_loader_path,
+	    (uint64_t)(uintptr_t)new_argv, envp_ptr));
+	if (map_sz > 0)
+		dfly_syscall2(DFLY_SYS_munmap, (uint64_t)(uintptr_t)new_argv,
+		    map_sz);
+	return r;
+}
+
+static int
+try_exec_linux_root_script(const char *path, uint64_t argv_ptr,
+    uint64_t envp_ptr, int64_t *out_ret)
+{
+	if (g_linux_root[0] == 0 || g_loader_path[0] == 0 ||
+	    !k_starts_with(path, g_linux_root))
+		return 0;
+
+	int64_t fd = dfly_syscall3(DFLY_SYS_open,
+	    (uint64_t)(uintptr_t)path, DFLY_O_RDONLY, 0);
+	if (fd < 0)
+		return 0;
+
+	char hdr[128];
+	int64_t n = dfly_syscall3(DFLY_SYS_read, (uint64_t)fd,
+	    (uint64_t)(uintptr_t)hdr, sizeof(hdr) - 1);
+	dfly_syscall1(DFLY_SYS_close, (uint64_t)fd);
+	if (n < 3 || hdr[0] != '#' || hdr[1] != '!')
+		return 0;
+	hdr[n] = 0;
+
+	size_t pos = 2;
+	while (hdr[pos] == ' ' || hdr[pos] == '\t')
+		pos++;
+
+	char interp[256];
+	size_t ilen = 0;
+	while (hdr[pos] != 0 && hdr[pos] != '\n' && hdr[pos] != '\r' &&
+	    hdr[pos] != ' ' && hdr[pos] != '\t' && ilen + 1 < sizeof(interp))
+		interp[ilen++] = hdr[pos++];
+	interp[ilen] = 0;
+	if (interp[0] != '/')
+		return 0;
+
+	while (hdr[pos] == ' ' || hdr[pos] == '\t')
+		pos++;
+	char iarg[128];
+	size_t alen = 0;
+	while (hdr[pos] != 0 && hdr[pos] != '\n' && hdr[pos] != '\r' &&
+	    alen + 1 < sizeof(iarg))
+		iarg[alen++] = hdr[pos++];
+	while (alen > 0 && (iarg[alen - 1] == ' ' || iarg[alen - 1] == '\t'))
+		alen--;
+	iarg[alen] = 0;
+
+	char cand[512];
+	size_t rlen = k_strlen(g_linux_root);
+	if (rlen + ilen + 1 > sizeof(cand))
+		return 0;
+	k_memcpy(cand, g_linux_root, rlen);
+	k_memcpy(cand + rlen, interp, ilen + 1);
+
+	struct dfly_stat st;
+	if (dfly_syscall4(DFLY_SYS_fstatat, DFLY_AT_FDCWD,
+	    (uint64_t)(uintptr_t)cand, (uint64_t)(uintptr_t)&st, 0) != 0)
+		return 0;
+
+	*out_ret = exec_with_loader(cand, (iarg[0] != 0) ? iarg : NULL, path,
+	    NULL, argv_ptr, envp_ptr);
+	return 1;
+}
+
+static uint64_t
+strip_linux_root_from_envp(uint64_t envp_ptr, const char *new_envp[256],
+    char new_path[2048])
+{
+	if (envp_ptr == 0 || g_linux_root[0] == 0)
+		return envp_ptr;
+
+	size_t rlen = k_strlen(g_linux_root);
+	const char *const *orig = (const char *const *)(uintptr_t)envp_ptr;
+	int envc = 0;
+	int path_idx = -1;
+	while (orig[envc] != NULL) {
+		if (envc >= 255)
+			return envp_ptr;
+		if (path_idx < 0 && k_starts_with(orig[envc], "PATH="))
+			path_idx = envc;
+		envc++;
+	}
+	if (path_idx < 0)
+		return envp_ptr;
+
+	const char *val = orig[path_idx] + 5;
+	size_t out = 0;
+	const char *prefix = "PATH=";
+	for (size_t i = 0; prefix[i] != 0; i++)
+		new_path[out++] = prefix[i];
+
+	int stripped = 0;
+	int any_kept = 0;
+	const char *p = val;
+	for (;;) {
+		const char *colon = p;
+		while (*colon != 0 && *colon != ':')
+			colon++;
+		size_t seglen = (size_t)(colon - p);
+		int is_linux = (seglen >= rlen && k_starts_with(p, g_linux_root) &&
+		    (seglen == rlen || p[rlen] == '/'));
+		if (is_linux) {
+			stripped = 1;
+		} else {
+			size_t need = (any_kept ? 1U : 0U) + seglen;
+			if (out + need >= 2048U)
+				return envp_ptr;
+			if (any_kept)
+				new_path[out++] = ':';
+			if (seglen > 0) {
+				k_memcpy(new_path + out, p, seglen);
+				out += seglen;
+			}
+			any_kept = 1;
+		}
+		if (*colon == 0)
+			break;
+		p = colon + 1;
+	}
+	if (!stripped)
+		return envp_ptr;
+
+	if (!any_kept)
+		k_strlcpy(new_path, "PATH=/usr/local/bin:/usr/bin:/bin", 2048);
+	else
+		new_path[out] = 0;
+
+	for (int i = 0; i < envc; i++)
+		new_envp[i] = orig[i];
+	new_envp[path_idx] = new_path;
+	new_envp[envc] = NULL;
+	return (uint64_t)(uintptr_t)new_envp;
+}
+
+int64_t
+handle_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr)
+{
+	if (path_ptr == 0)
+		return -L_EFAULT;
+	const char *path = (const char *)(uintptr_t)path_ptr;
+	if (is_proc_self_exe(path))
+		path = g_guest_exe_path;
+	char rbuf[512];
+	if (path[0] == '/')
+		path = resolve_linux_path(path, rbuf, sizeof(rbuf), 0);
+
+	/* Keep /bin/sh (used by make/cmake/system()/popen()) inside SUD. */
+	char shbuf[512];
+	if (g_linux_root[0] != 0 &&
+	    (k_streq(path, "/bin/sh") || k_streq(path, "/usr/bin/sh"))) {
+		size_t rlen = k_strlen(g_linux_root);
+		const char *suffix = "/bin/sh";
+		size_t slen = k_strlen(suffix);
+		if (rlen + slen + 1 <= sizeof(shbuf)) {
+			k_memcpy(shbuf, g_linux_root, rlen);
+			k_memcpy(shbuf + rlen, suffix, slen + 1);
+			struct dfly_stat st;
+			if (dfly_syscall4(DFLY_SYS_fstatat, DFLY_AT_FDCWD,
+			    (uint64_t)(uintptr_t)shbuf,
+			    (uint64_t)(uintptr_t)&st, 0) == 0)
+				path = shbuf;
+		}
+	}
+
+	if (is_linux_elf_binary(path) && g_loader_path[0] != 0) {
+		const char *const *orig = (const char *const *)(uintptr_t)argv_ptr;
+		const char *argv0 = NULL;
+		if (orig != NULL && orig[0] != NULL && !k_streq(orig[0], path))
+			argv0 = orig[0];
+		return exec_with_loader(path, NULL, NULL, argv0, argv_ptr,
+		    envp_ptr);
+	}
+
+	int64_t sret = 0;
+	if (try_exec_linux_root_script(path, argv_ptr, envp_ptr, &sret))
+		return sret;
+
+	const char *native_envp[256];
+	char native_path[2048];
+	uint64_t clean_envp = strip_linux_root_from_envp(envp_ptr, native_envp,
+	    native_path);
+
+	return bsd_neg_to_linux(dfly_syscall3(DFLY_SYS_execve,
+	    (uint64_t)(uintptr_t)path, argv_ptr, clean_envp));
+}
+
+int64_t
+handle_wait4(uint64_t pid, uint64_t status_ptr, uint64_t lopts,
+    uint64_t rusage_ptr)
+{
+	uint64_t dopts = 0;
+	if (lopts & L_WNOHANG)    dopts |= DFLY_WNOHANG;
+	if (lopts & L_WUNTRACED)  dopts |= DFLY_WUNTRACED;
+	if (lopts & L_WCONTINUED) dopts |= DFLY_WCONTINUED;
+
+	int64_t r = dfly_syscall4(DFLY_SYS_wait4, pid, status_ptr, dopts,
+	    rusage_ptr);
+	if (r > 0 && status_ptr != 0) {
+		int st = *(const int *)(uintptr_t)status_ptr;
+		int low = st & 0x7f;
+		if (low != 0 && low != 0x7f) {
+			int lsig = dfly_sig_to_linux(low);
+			st = (st & ~0x7f) | (lsig & 0x7f);
+			*(int *)(uintptr_t)status_ptr = st;
+		} else if ((st & 0xff) == 0x7f) {
+			int sig = (st >> 8) & 0xff;
+			int lsig = dfly_sig_to_linux(sig);
+			st = (st & ~0xff00) | ((lsig & 0xff) << 8);
+			*(int *)(uintptr_t)status_ptr = st;
+		}
+	}
+	return bsd_neg_to_linux(r);
+}
+
+int64_t
+handle_clone(struct sud_uframe *uf)
+{
+	uint64_t flags = uf->rdi;
+	uint64_t child_stack = uf->rsi;
+	uint64_t parent_tid = uf->rdx;
+	uint64_t child_tid = uf->r10;
+	uint64_t newtls = uf->r8;
+
+	if ((flags & (L_CLONE_VM | L_CLONE_THREAD)) !=
+	    (L_CLONE_VM | L_CLONE_THREAD)) {
+		return handle_process_fork(uf, flags, child_stack,
+		    parent_tid, child_tid, newtls);
+	}
+
+	int64_t slab = dfly_syscall7(DFLY_SYS_mmap, 0, 65536ULL, 0x3 /* RW */,
+	    DFLY_MAP_PRIVATE | DFLY_MAP_ANON, (uint64_t)-1, 0, 0);
+	if (slab < 0)
+		return bsd_neg_to_linux(slab);
+
+	struct host_tls *htls = (struct host_tls *)(uintptr_t)slab;
+	k_bzero(htls, sizeof(*htls));
+	htls->host_stack_top = (uint64_t)slab + 65536ULL;
+	htls->in_translator = 1;
+	htls->guest_ss_flags = L_SS_DISABLE;
+
+	struct clone_boot_ctx *ctx =
+	    (struct clone_boot_ctx *)(uintptr_t)(slab + 256);
+	k_memcpy(&ctx->uf, uf, sizeof(*uf));
+	ctx->uf.rax = 0;
+	if (child_stack != 0)
+		ctx->uf.rsp = child_stack;
+	ctx->htls = htls;
+	ctx->flags = flags;
+	ctx->child_tid_ptr = child_tid;
+	ctx->newtls = newtls;
+
+	int32_t new_tid = 0;
+	struct dfly_lwp_params params;
+	k_bzero(&params, sizeof(params));
+	params.lwp_func = clone_child_entry;
+	params.lwp_arg = ctx;
+	params.lwp_stack = (void *)(uintptr_t)htls->host_stack_top;
+	params.lwp_tid1 = &new_tid;
+	if (flags & L_CLONE_PARENT_SETTID)
+		params.lwp_tid2 = (int32_t *)(uintptr_t)parent_tid;
+
+	int64_t r = dfly_syscall1(DFLY_SYS_lwp_create,
+	    (uint64_t)(uintptr_t)&params);
+	if (r < 0) {
+		dfly_syscall2(DFLY_SYS_munmap, (uint64_t)slab, 65536ULL);
+		return bsd_neg_to_linux(r);
+	}
+	return (int64_t)new_tid;
+}
+
+int64_t
+handle_tgkill(int64_t tgid, int64_t tid, int lsig)
+{
+	if (lsig >= 32)
+		return 0;
+	if (lsig < 0)
+		return -L_EINVAL;
+	int dsig = linux_sig_to_dfly(lsig);
+	if (dsig < 0)
+		return -L_EINVAL;
+	return bsd_neg_to_linux(dfly_syscall3(DFLY_SYS_lwp_kill,
+	    (uint64_t)tgid, (uint64_t)tid, (uint64_t)dsig));
+}
+
+int64_t
+handle_kill(int64_t pid, int lsig)
+{
+	if (lsig >= 32)
+		return 0;
+	if (lsig < 0)
+		return -L_EINVAL;
+	int dsig = linux_sig_to_dfly(lsig);
+	if (dsig < 0)
+		return -L_EINVAL;
+	return bsd_neg_to_linux(dfly_syscall2(DFLY_SYS_kill,
+	    (uint64_t)pid, (uint64_t)dsig));
+}

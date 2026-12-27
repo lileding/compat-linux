@@ -53,8 +53,14 @@ SEED_PACKAGES = [
 TOOLCHAIN_PACKAGES = [
     "binutils",
     "gcc",
+    "g++",
     "libc6-dev",
+    "make",
+    "cmake",
+    "git",
     "python3",
+    "python3-venv",
+    "python3-pip",
 ]
 
 USRMERGE_DIRS = ("bin", "sbin", "lib", "lib64")
@@ -361,6 +367,11 @@ def main():
     gcc_p = os.path.join(target, "usr/bin/gcc")
     if not os.path.lexists(cc_p) and os.path.exists(gcc_p):
         os.symlink("gcc", cc_p)
+
+    cxx_p = os.path.join(target, "usr/bin/c++")
+    gxx_p = os.path.join(target, "usr/bin/g++")
+    if not os.path.lexists(cxx_p) and os.path.exists(gxx_p):
+        os.symlink("g++", cxx_p)
 
     # GCC searches <prefix>/x86_64-linux-gnu/bin/ before PATH for as/ld.
     as_gnu = os.path.join(target, "usr/bin/x86_64-linux-gnu-as")

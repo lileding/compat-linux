@@ -106,10 +106,20 @@ main(void)
 	    MAP_PRIVATE | MAP_ANON, -1, 0);
 	assert(hstack != MAP_FAILED);
 
+	struct {
+		uint64_t host_stack_top;
+	} tls;
+	tls.host_stack_top = (uint64_t)(uintptr_t)hstack + 65536;
+	if (dfly_set_tls_area(1, &tls, -1) != 0) {
+		fprintf(stderr, "dfly_set_tls_area(%%gs) failed\n");
+		return 1;
+	}
+
 	struct sud_config cfg;
 	memset(&cfg, 0, sizeof(cfg));
 	cfg.handler_rip = (uint64_t)(uintptr_t)test_trampoline;
 	cfg.fallback_stack = (uint64_t)(uintptr_t)hstack + 65536;
+	cfg.stack_offset = 0;
 	cfg.nranges = 1;
 	cfg.ranges[0].start = (uint64_t)(uintptr_t)guest_page;
 	cfg.ranges[0].end = (uint64_t)(uintptr_t)guest_page + 4096;
@@ -141,6 +151,7 @@ main(void)
 		perror("SUD_IOC_DISABLE");
 		return 1;
 	}
+	dfly_set_tls_area(1, NULL, 0);
 	close(fd);
 	printf("[test_sud] PASS\n");
 	return 0;

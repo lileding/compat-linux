@@ -119,6 +119,14 @@
 #define DFLY_SYS_execve		59
 #define DFLY_SYS_getgroups	79
 #define DFLY_SYS_setpgid	82
+#define DFLY_SYS_setitimer	83
+#define DFLY_SYS_getitimer	86
+#define DFLY_SYS_setuid		23
+#define DFLY_SYS_setgid		181
+#define DFLY_SYS_setreuid	126
+#define DFLY_SYS_setregid	127
+#define DFLY_SYS_setresuid	311
+#define DFLY_SYS_setresgid	312
 #define DFLY_SYS_getrusage	117
 #define DFLY_SYS_msync		65
 #define DFLY_SYS_setpriority	96

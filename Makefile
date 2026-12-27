@@ -20,23 +20,29 @@ CFLAGS=		-O2 -Wall -Wextra -Werror $(SUD_INC)
 FREESTAND_CFLAGS= -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -mno-sse -mno-sse2 \
 		$(SUD_INC)
 
+TR_HDRS=	$(ROOT)/runtime/dfly_syscall.h $(ROOT)/runtime/linux_abi.h $(ROOT)/runtime/translator.h $(SUD_DEP)
+TR_SRCS=	tr_util tr_fs tr_procfs tr_fd tr_proc tr_net tr_sig tr_dispatch
+TR_OBJS=	$(TR_SRCS:%=$(ROOT)/build/%.o)
+
 all: runtime tests
 
 runtime: $(ROOT)/build/compat-linux
 
-$(ROOT)/build/translator.o: $(ROOT)/runtime/translator.c $(ROOT)/runtime/dfly_syscall.h $(SUD_DEP)
+.for _m in $(TR_SRCS)
+$(ROOT)/build/$(_m).o: $(ROOT)/runtime/$(_m).c $(TR_HDRS)
 	mkdir -p $(ROOT)/build
-	$(CC) $(FREESTAND_CFLAGS) -c $(ROOT)/runtime/translator.c -o $@
+	$(CC) $(FREESTAND_CFLAGS) -c $(ROOT)/runtime/$(_m).c -o $@
+.endfor
 
 $(ROOT)/build/trampoline.o: $(ROOT)/runtime/trampoline.S
 	mkdir -p $(ROOT)/build
 	$(CC) -c $(ROOT)/runtime/trampoline.S -o $@
 
-$(ROOT)/build/compat-linux: $(ROOT)/runtime/compat_linux.c $(ROOT)/build/translator.o $(ROOT)/build/trampoline.o $(ROOT)/runtime/dfly_syscall.h $(SUD_DEP)
+$(ROOT)/build/compat-linux: $(ROOT)/runtime/compat_linux.c $(TR_OBJS) $(ROOT)/build/trampoline.o $(TR_HDRS)
 	mkdir -p $(ROOT)/build
 	$(CC) $(CFLAGS) -static -Wl,-Ttext-segment=0x40000000 \
 		$(ROOT)/runtime/compat_linux.c \
-		$(ROOT)/build/translator.o \
+		$(TR_OBJS) \
 		$(ROOT)/build/trampoline.o \
 		-o $@
 
@@ -72,7 +78,13 @@ $(ROOT)/build/linux_sig_test: $(ROOT)/tests/linux_sig_test.c
 
 test: runtime tests
 	$(ROOT)/build/test_sud
-	COMPAT_LINUX_TRACE=1 $(ROOT)/build/compat-linux $(ROOT)/build/linux_hello
+	env -i $(ROOT)/build/compat-linux $(ROOT)/build/linux_hello
+	env -i $(ROOT)/build/compat-linux $(ROOT)/build/linux_fs_test
+	env -i $(ROOT)/build/compat-linux $(ROOT)/build/linux_net_test
+	env -i $(ROOT)/build/compat-linux $(ROOT)/build/linux_sig_test
+	@if [ -d "$(ROOT)/build/toolchain-root" ]; then \
+		$(ROOT)/scripts/compat-linux-toolchain-test $(ROOT)/build/toolchain-root; \
+	fi
 
 vkernel-test: runtime tests
 	python3 $(ROOT)/tests/run_vkernel_test.py

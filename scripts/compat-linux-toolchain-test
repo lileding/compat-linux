@@ -235,6 +235,140 @@ print("python3 checks ok")
 EOF
 echo "Stage C PASS"
 
+if [ -x "$ROOT/usr/bin/g++" ]; then
+	echo "=== Stage D: g++ ==="
+	cat > "$TMPDIR/cxx.cpp" <<'EOF'
+#include <iostream>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+int main() {
+	std::vector<int> v{1, 2, 3, 4};
+	int sum = 0;
+	std::mutex mu;
+	auto fn = [&](int start) {
+		for (int i = start; i < (int)v.size(); i += 2) {
+			std::lock_guard<std::mutex> lk(mu);
+			sum += v[i];
+		}
+	};
+	std::thread t1(fn, 0), t2(fn, 1);
+	t1.join();
+	t2.join();
+	std::string caught;
+	try {
+		throw std::runtime_error("boom");
+	} catch (const std::exception &e) {
+		caught = e.what();
+	}
+	std::cout << sum << " " << caught << std::endl;
+	return 0;
+}
+EOF
+	run_cl "$ROOT/usr/bin/g++" -std=c++17 -O2 -pthread "$TMPDIR/cxx.cpp" -o "$TMPDIR/cxx"
+	out=$(run_cl "$TMPDIR/cxx")
+	[ "$out" = "10 boom" ]
+	echo "Stage D PASS"
+fi
+
+if [ -x "$ROOT/usr/bin/cmake" ] && [ -x "$ROOT/usr/bin/make" ]; then
+	echo "=== Stage E: cmake + make ==="
+	mkdir -p "$TMPDIR/cm/src" "$TMPDIR/cm/build"
+	cat > "$TMPDIR/cm/src/CMakeLists.txt" <<'EOF'
+cmake_minimum_required(VERSION 3.16)
+project(cl_demo LANGUAGES C CXX)
+set(CMAKE_CXX_STANDARD 17)
+add_library(mylib STATIC lib.cpp)
+add_executable(c_app app.c)
+add_executable(cxx_app app.cpp)
+target_link_libraries(cxx_app PRIVATE mylib)
+EOF
+	cat > "$TMPDIR/cm/src/lib.cpp" <<'EOF'
+#include <string>
+std::string greeting() { return "cmake-cxx-ok"; }
+EOF
+	cat > "$TMPDIR/cm/src/app.c" <<'EOF'
+#include <stdio.h>
+int main(void) { puts("cmake-c-ok"); return 0; }
+EOF
+	cat > "$TMPDIR/cm/src/app.cpp" <<'EOF'
+#include <iostream>
+#include <string>
+std::string greeting();
+int main() { std::cout << greeting() << std::endl; return 0; }
+EOF
+	run_cl "$ROOT/usr/bin/cmake" -S "$TMPDIR/cm/src" -B "$TMPDIR/cm/build" \
+		-DCMAKE_MAKE_PROGRAM="$ROOT/usr/bin/make" \
+		-DCMAKE_C_COMPILER="$ROOT/usr/bin/gcc" \
+		-DCMAKE_CXX_COMPILER="$ROOT/usr/bin/g++" >/dev/null
+	run_cl "$ROOT/usr/bin/cmake" --build "$TMPDIR/cm/build" -j 2 >/dev/null
+	out=$(run_cl "$TMPDIR/cm/build/c_app")
+	[ "$out" = "cmake-c-ok" ]
+	out=$(run_cl "$TMPDIR/cm/build/cxx_app")
+	[ "$out" = "cmake-cxx-ok" ]
+	echo "Stage E PASS"
+fi
+
+if [ -x "$ROOT/usr/bin/git" ]; then
+	echo "=== Stage F: git ==="
+	run_cl "$ROOT/usr/bin/git" --version >/dev/null
+	mkdir -p "$TMPDIR/repo"
+	run_cl "$ROOT/usr/bin/git" -C "$TMPDIR/repo" init -b main >/dev/null
+	run_cl "$ROOT/usr/bin/git" -C "$TMPDIR/repo" config user.name "Test"
+	run_cl "$ROOT/usr/bin/git" -C "$TMPDIR/repo" config user.email "t@example.com"
+	echo "hello" > "$TMPDIR/repo/a.txt"
+	run_cl "$ROOT/usr/bin/git" -C "$TMPDIR/repo" add a.txt
+	run_cl "$ROOT/usr/bin/git" -C "$TMPDIR/repo" commit -m "init" >/dev/null
+	run_cl "$ROOT/usr/bin/git" --no-pager -C "$TMPDIR/repo" log -1 --oneline | grep -q "init"
+	echo "world" >> "$TMPDIR/repo/a.txt"
+	run_cl "$ROOT/usr/bin/git" --no-pager -C "$TMPDIR/repo" diff --stat | grep -q "a.txt"
+	run_cl "$ROOT/usr/bin/git" -C "$TMPDIR/repo" branch dev
+	run_cl "$ROOT/usr/bin/git" -C "$TMPDIR/repo" tag v1
+	run_cl "$ROOT/usr/bin/git" clone "$TMPDIR/repo" "$TMPDIR/repo2" >/dev/null
+	run_cl "$ROOT/usr/bin/git" ls-remote https://github.com/lileding/compat-linux.git HEAD | grep -q "HEAD$"
+	echo "Stage F PASS"
+fi
+
+if [ -x "$ROOT/usr/bin/python3" ]; then
+	echo "=== Stage G: python3 venv/pip + /proc + memfd_create ==="
+	run_cl "$ROOT/usr/bin/python3" -m venv "$TMPDIR/myvenv"
+	run_cl "$TMPDIR/myvenv/bin/python3" - "$TMPDIR/myvenv" <<'EOF'
+import os, sys, mmap
+venv = sys.argv[1]
+assert sys.prefix == venv, (sys.prefix, venv)
+assert sys.executable == os.path.join(venv, "bin", "python3"), sys.executable
+for p in ("/proc/cpuinfo", "/proc/meminfo", "/proc/self/cmdline",
+          "/proc/self/status", "/proc/self/stat"):
+    data = open(p, "rb").read()
+    assert len(data) > 0, p
+fd = os.memfd_create("test")
+os.write(fd, b"hello-memfd")
+os.ftruncate(fd, 4096)
+os.lseek(fd, 0, os.SEEK_SET)
+assert os.read(fd, 11) == b"hello-memfd"
+m = mmap.mmap(fd, 4096)
+assert m[:11] == b"hello-memfd"
+m.close()
+os.close(fd)
+EOF
+	run_cl "$TMPDIR/myvenv/bin/python3" -m pip --version >/dev/null
+	mkdir -p "$TMPDIR/pkg/mypkg"
+	cat > "$TMPDIR/pkg/setup.py" <<'EOF'
+from setuptools import setup
+setup(name="mypkg", version="0.1", packages=["mypkg"])
+EOF
+	cat > "$TMPDIR/pkg/mypkg/__init__.py" <<'EOF'
+def greet():
+    return "pip-ok"
+EOF
+	run_cl "$TMPDIR/myvenv/bin/python3" -m pip install --no-build-isolation --no-deps --no-index "$TMPDIR/pkg" >/dev/null
+	out=$(run_cl "$TMPDIR/myvenv/bin/python3" -c "import mypkg; print(mypkg.greet())")
+	[ "$out" = "pip-ok" ]
+	echo "Stage G PASS"
+fi
+
 if grep -q "UNIMPLEMENTED" "$ERR_LOG"; then
 	echo "FAIL: UNIMPLEMENTED syscall detected:" >&2
 	grep "UNIMPLEMENTED" "$ERR_LOG" >&2

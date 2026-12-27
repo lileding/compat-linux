@@ -26,6 +26,8 @@ extern uint64_t g_brk_cur;
 extern uint64_t g_brk_limit;
 extern int g_trace_syscalls;
 extern char g_guest_exe_path[512];
+extern char g_guest_cmdline[2048];
+extern size_t g_guest_cmdline_len;
 extern char g_loader_path[512];
 extern char g_linux_root[512];
 extern uint64_t g_excl_lo;
@@ -383,12 +385,13 @@ static void
 usage(const char *prog, FILE *out)
 {
 	fprintf(out,
-	    "Usage: %s [-r <sysroot>] [-t] [-h] [--] <linux-elf64-binary> [args...]\n"
+	    "Usage: %s [-r <sysroot>] [-a <argv0>] [-t] [-h] [--] <linux-elf64-binary> [args...]\n"
 	    "\n"
 	    "Options:\n"
-	    "  -r, --root <dir>  Linux sysroot overlay (default: /compat/linux)\n"
-	    "  -t, --trace       Trace translated Linux syscalls to stderr\n"
-	    "  -h, --help        Show this help and exit\n"
+	    "  -r, --root <dir>    Linux sysroot overlay (default: /compat/linux)\n"
+	    "  -a, --argv0 <name>  Override guest argv[0]\n"
+	    "  -t, --trace         Trace translated Linux syscalls to stderr\n"
+	    "  -h, --help          Show this help and exit\n"
 	    "\n"
 	    "Environment (optional; CLI flags take precedence):\n"
 	    "  COMPAT_LINUX_ROOT   Same as -r\n"
@@ -409,6 +412,7 @@ main(int argc, char **argv, char **envp)
 	if (lroot == NULL)
 		lroot = "/compat/linux";
 
+	const char *argv0_override = NULL;
 	int argi = 1;
 	while (argi < argc && argv[argi][0] == '-' && argv[argi][1] != '\0') {
 		const char *opt = argv[argi];
@@ -423,6 +427,16 @@ main(int argc, char **argv, char **envp)
 		    strcmp(opt, "--trace") == 0) {
 			g_trace_syscalls = 1;
 			argi++;
+		} else if (strcmp(opt, "-a") == 0 ||
+		    strcmp(opt, "--argv0") == 0) {
+			if (argi + 1 >= argc) {
+				fprintf(stderr, "%s: %s requires an argument\n",
+				    argv[0], opt);
+				usage(argv[0], stderr);
+				return 2;
+			}
+			argv0_override = argv[argi + 1];
+			argi += 2;
 		} else if (strcmp(opt, "-r") == 0 ||
 		    strcmp(opt, "--root") == 0) {
 			if (argi + 1 >= argc) {
@@ -504,9 +518,20 @@ main(int argc, char **argv, char **envp)
 	uint64_t at_execfn = push_bytes(&sp_bytes, elf_path, strlen(elf_path) + 1);
 
 	int guest_argc = argc - argi;
+	g_guest_cmdline_len = 0;
+	for (int i = 0; i < guest_argc; i++) {
+		const char *s = (i == 0 && argv0_override != NULL) ?
+		    argv0_override : argv[argi + i];
+		size_t slen = strlen(s) + 1;
+		if (g_guest_cmdline_len + slen <= sizeof(g_guest_cmdline)) {
+			memcpy(g_guest_cmdline + g_guest_cmdline_len, s, slen);
+			g_guest_cmdline_len += slen;
+		}
+	}
 	uint64_t *guest_argv_ptrs = calloc((size_t)guest_argc + 1, sizeof(uint64_t));
 	for (int i = guest_argc - 1; i >= 0; i--) {
-		const char *s = argv[argi + i];
+		const char *s = (i == 0 && argv0_override != NULL) ?
+		    argv0_override : argv[argi + i];
 		guest_argv_ptrs[i] = push_bytes(&sp_bytes, s, strlen(s) + 1);
 	}
 
