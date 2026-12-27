@@ -1,0 +1,35 @@
+#!/bin/sh
+set -eu
+echo "=== [probe] checking host /dev/sud & /compat/linux ==="
+ls -la /dev/sud
+df -h /compat/linux
+echo "=== [probe] running Antigravity SSH probe via SSH_ORIGINAL_COMMAND='sh -s' ==="
+SSH_ORIGINAL_COMMAND="sh -s" "${COMPAT_LINUX_SSH:-/usr/local/bin/compat-linux-ssh}" << 'PROBE_SH'
+set -eu
+agy_os=$(uname -s)
+agy_arch=$(uname -m)
+agy_lb=$(getconf LONG_BIT)
+agy_gnu=$(getconf GNU_LIBC_VERSION)
+agy_ldd=$(ldd --version </dev/null | head -n 1)
+agy_awk=$(command -v awk)
+agy_deb=$(cat /etc/debian_version)
+agy_stat=$(stat -c %s /etc/debian_version)
+agy_gzip=$(command -v gzip)
+agy_native_os=$(/usr/bin/uname -s)
+echo "AGY_PROBE_OS=$agy_os"
+echo "AGY_PROBE_ARCH=$agy_arch"
+echo "AGY_PROBE_LONG_BIT=$agy_lb"
+echo "AGY_PROBE_GNU_LIBC=$agy_gnu"
+echo "AGY_PROBE_LDD=$agy_ldd"
+echo "AGY_PROBE_AWK=$agy_awk"
+echo "AGY_PROBE_DEBIAN_VERSION=$agy_deb"
+echo "AGY_PROBE_STAT_BYTES=$agy_stat"
+echo "AGY_PROBE_GZIP=$agy_gzip"
+echo "AGY_NATIVE_PASSTHROUGH_OS=$agy_native_os"
+[ "$agy_os" = "Linux" ]
+[ "$agy_arch" = "x86_64" ]
+[ "$agy_lb" = "64" ]
+case "$agy_gnu" in glibc\ 2.*) ;; *) exit 1 ;; esac
+[ "$agy_native_os" = "DragonFly" ]
+echo "AGY_SSH_PROBE_PASS"
+PROBE_SH

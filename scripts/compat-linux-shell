@@ -1,0 +1,22 @@
+#!/bin/sh
+set -e
+COMPAT_LINUX="${COMPAT_LINUX:-/usr/local/bin/compat-linux}"
+if [ ! -e /dev/sud ]; then
+    echo "compat-linux-shell: /dev/sud missing (run: doas kldload sud)" >&2
+    exit 1
+fi
+if [ ! -e /compat/linux/lib64/ld-linux-x86-64.so.2 ]; then
+    echo "compat-linux-shell: /compat/linux glibc runtime missing" >&2
+    exit 1
+fi
+export COMPAT_LINUX_ROOT=/compat/linux
+export GODEBUG=netdns=go
+export SSL_CERT_FILE=/etc/ssl/cert.pem
+export PATH=/compat/linux/usr/bin:/compat/linux/bin:/usr/local/bin:/usr/bin:/bin
+if [ "$#" -eq 0 ]; then
+    exec "$COMPAT_LINUX" /compat/linux/bin/bash -l
+elif [ "$1" = "-c" ] || [ "$1" = "-lc" ] || [ "$1" = "-s" ]; then
+    exec "$COMPAT_LINUX" /compat/linux/bin/bash "$@"
+else
+    exec "$COMPAT_LINUX" /compat/linux/bin/bash -c 'exec "$@"' _ "$@"
+fi
