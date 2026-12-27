@@ -19,6 +19,10 @@ uint32_t g_fake_groups[32];
 int g_fake_ngroups = -1;
 uint64_t g_excl_lo = 0;
 uint64_t g_excl_hi = 0;
+uint64_t g_vdso_base = 0;
+uint64_t g_vdso_size = 0;
+uint64_t g_stack_lo = 0;
+uint64_t g_stack_hi = 0;
 static volatile int g_brk_lock = 0;
 
 void
@@ -656,6 +660,8 @@ handle_clock_getres(uint64_t lclk, uint64_t res)
 	int64_t err = linux_clock_to_dfly(lclk, &dclk);
 	if (err < 0)
 		return err;
+	if (res == 0)
+		return 0;
 	return bsd_neg_to_linux(
 	    dfly_syscall2(DFLY_SYS_clock_getres, dclk, res));
 }

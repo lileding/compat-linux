@@ -114,13 +114,21 @@
 #define L_SYS_getsid		124
 #define L_SYS_capget		125
 #define L_SYS_capset		126
+#define L_SYS_rt_sigpending	127
+#define L_SYS_rt_sigtimedwait	128
 #define L_SYS_rt_sigsuspend	130
 #define L_SYS_sigaltstack	131
 #define L_SYS_mknod		133
 #define L_SYS_statfs		137
 #define L_SYS_fstatfs		138
+#define L_SYS_getpriority	140
+#define L_SYS_setpriority	141
 #define L_SYS_sched_getparam	143
 #define L_SYS_sched_getscheduler 145
+#define L_SYS_mlock		149
+#define L_SYS_munlock		150
+#define L_SYS_mlockall		151
+#define L_SYS_munlockall	152
 #define L_SYS_prctl		157
 #define L_SYS_arch_prctl	158
 #define L_SYS_setrlimit		160
@@ -132,10 +140,16 @@
 #define L_SYS_tkill		200
 #define L_SYS_time		201
 #define L_SYS_futex		202
+#define L_SYS_sched_setaffinity	203
 #define L_SYS_sched_getaffinity	204
 #define L_SYS_epoll_create	213
 #define L_SYS_getdents64	217
 #define L_SYS_set_tid_address	218
+#define L_SYS_timer_create	222
+#define L_SYS_timer_settime	223
+#define L_SYS_timer_gettime	224
+#define L_SYS_timer_getoverrun	225
+#define L_SYS_timer_delete	226
 #define L_SYS_clock_gettime	228
 #define L_SYS_clock_getres	229
 #define L_SYS_clock_nanosleep	230
@@ -164,6 +178,7 @@
 #define L_SYS_inotify_add_watch	254
 #define L_SYS_inotify_rm_watch	255
 #define L_SYS_set_robust_list	273
+#define L_SYS_get_robust_list	274
 #define L_SYS_splice		275
 #define L_SYS_sync_file_range	277
 #define L_SYS_utimensat		280
@@ -183,6 +198,7 @@
 #define L_SYS_inotify_init1	294
 #define L_SYS_preadv		295
 #define L_SYS_pwritev		296
+#define L_SYS_recvmmsg		299
 #define L_SYS_prlimit64		302
 #define L_SYS_sendmmsg		307
 #define L_SYS_syncfs		306
@@ -191,12 +207,54 @@
 #define L_SYS_getrandom		318
 #define L_SYS_memfd_create	319
 #define L_SYS_execveat		322
+#define L_SYS_membarrier	324
 #define L_SYS_copy_file_range	326
 #define L_SYS_statx		332
 #define L_SYS_rseq		334
 #define L_SYS_close_range	436
 #define L_SYS_openat2		437
 #define L_SYS_faccessat2	439
+#define L_SYS_epoll_pwait2	441
+
+#define L_MCL_CURRENT		1
+#define L_MCL_FUTURE		2
+#define L_MSG_WAITFORONE	0x10000
+#define L_STATX_BASIC_STATS	0x000007ffU
+
+struct linux_statx_timestamp {
+	int64_t		tv_sec;
+	uint32_t	tv_nsec;
+	int32_t		__reserved;
+};
+_Static_assert(sizeof(struct linux_statx_timestamp) == 16, "statx_ts size");
+
+struct linux_statx {
+	uint32_t	stx_mask;
+	uint32_t	stx_blksize;
+	uint64_t	stx_attributes;
+	uint32_t	stx_nlink;
+	uint32_t	stx_uid;
+	uint32_t	stx_gid;
+	uint16_t	stx_mode;
+	uint16_t	__spare0[1];
+	uint64_t	stx_ino;
+	uint64_t	stx_size;
+	uint64_t	stx_blocks;
+	uint64_t	stx_attributes_mask;
+	struct linux_statx_timestamp stx_atime;
+	struct linux_statx_timestamp stx_btime;
+	struct linux_statx_timestamp stx_ctime;
+	struct linux_statx_timestamp stx_mtime;
+	uint32_t	stx_rdev_major;
+	uint32_t	stx_rdev_minor;
+	uint32_t	stx_dev_major;
+	uint32_t	stx_dev_minor;
+	uint64_t	stx_mnt_id;
+	uint32_t	stx_dio_mem_align;
+	uint32_t	stx_dio_offset_align;
+	uint64_t	__spare3[12];
+};
+_Static_assert(sizeof(struct linux_statx) == 256, "linux_statx size");
 
 #define L_MFD_CLOEXEC		1
 #define L_MFD_ALLOW_SEALING	2

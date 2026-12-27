@@ -161,6 +161,7 @@ handle_process_fork(struct sud_uframe *uf, uint64_t flags, uint64_t child_stack,
 	/* Child process */
 	tr_brk_reset_lock();
 	tr_fd_reset_locks_after_fork();
+	tr_timers_reset_after_fork();
 	if (child_stack != 0)
 		uf->rsp = child_stack;
 	if ((flags & L_CLONE_SETTLS) && newtls != 0) {
@@ -670,4 +671,242 @@ handle_kill(int64_t pid, int lsig)
 		return -L_EINVAL;
 	return bsd_neg_to_linux(dfly_syscall2(DFLY_SYS_kill,
 	    (uint64_t)pid, (uint64_t)dsig));
+}
+
+struct posix_timer_entry {
+	int		in_use;
+	int		is_real_alarm;
+	uint64_t	dclk;
+	struct linux_itimerspec last_its;
+};
+
+#define POSIX_TIMERS_MAX	16
+static struct posix_timer_entry g_posix_timers[POSIX_TIMERS_MAX];
+static volatile int g_timer_lock = 0;
+
+static void timer_lock(void) { while (__atomic_test_and_set(&g_timer_lock, __ATOMIC_ACQUIRE)) ; }
+static void timer_unlock(void) { __atomic_clear(&g_timer_lock, __ATOMIC_RELEASE); }
+
+void
+tr_timers_reset_after_fork(void)
+{
+	g_timer_lock = 0;
+	for (int i = 0; i < POSIX_TIMERS_MAX; i++)
+		g_posix_timers[i].in_use = 0;
+}
+
+struct dfly_timeval64 {
+	int64_t tv_sec;
+	int64_t tv_usec;
+};
+
+struct dfly_itimerval64 {
+	struct dfly_timeval64 it_interval;
+	struct dfly_timeval64 it_value;
+};
+
+static void
+ts_to_tv_round_up(const struct linux_timespec *ts, struct dfly_timeval64 *tv)
+{
+	tv->tv_sec = ts->tv_sec;
+	if (ts->tv_nsec <= 0) {
+		tv->tv_usec = 0;
+	} else {
+		int64_t us = (ts->tv_nsec + 999LL) / 1000LL;
+		if (us >= 1000000LL) {
+			tv->tv_sec += 1;
+			us -= 1000000LL;
+		}
+		tv->tv_usec = us;
+	}
+}
+
+static void
+tv_to_ts(const struct dfly_timeval64 *tv, struct linux_timespec *ts)
+{
+	ts->tv_sec = tv->tv_sec;
+	ts->tv_nsec = tv->tv_usec * 1000LL;
+}
+
+int64_t
+handle_timer_create(uint64_t clockid, uint64_t sevp_ptr, uint64_t timerid_ptr)
+{
+	uint64_t dclk = 0;
+	int64_t err = linux_clock_to_dfly(clockid, &dclk);
+	if (err < 0)
+		return err;
+	if (timerid_ptr == 0)
+		return -L_EFAULT;
+
+	int32_t signo = 14; /* SIGALRM */
+	int32_t notify = 0; /* SIGEV_SIGNAL */
+	if (sevp_ptr != 0) {
+		k_memcpy(&signo, (const void *)(uintptr_t)(sevp_ptr + 8), 4);
+		k_memcpy(&notify, (const void *)(uintptr_t)(sevp_ptr + 12), 4);
+	}
+	int is_real_alarm = 0;
+	if (notify == 1 /* SIGEV_NONE */) {
+		is_real_alarm = 0;
+	} else if (notify == 0 /* SIGEV_SIGNAL */ && signo == 14) {
+		is_real_alarm = 1;
+	} else {
+		return -L_EOPNOTSUPP;
+	}
+
+	timer_lock();
+	int slot = -1;
+	for (int i = 0; i < POSIX_TIMERS_MAX; i++) {
+		if (!g_posix_timers[i].in_use) {
+			slot = i;
+			break;
+		}
+	}
+	if (slot < 0) {
+		timer_unlock();
+		return -L_EAGAIN;
+	}
+	k_bzero(&g_posix_timers[slot], sizeof(g_posix_timers[slot]));
+	g_posix_timers[slot].in_use = 1;
+	g_posix_timers[slot].is_real_alarm = is_real_alarm;
+	g_posix_timers[slot].dclk = dclk;
+	timer_unlock();
+
+	k_memcpy((void *)(uintptr_t)timerid_ptr, &slot, 4);
+	return 0;
+}
+
+int64_t
+handle_timer_settime(int32_t tid, uint64_t flags, uint64_t new_ptr,
+    uint64_t old_ptr)
+{
+	if (tid < 0 || tid >= POSIX_TIMERS_MAX)
+		return -L_EINVAL;
+	if (new_ptr == 0)
+		return -L_EFAULT;
+	struct linux_itimerspec nits;
+	k_memcpy(&nits, (const void *)(uintptr_t)new_ptr, sizeof(nits));
+	if (nits.it_value.tv_sec < 0 || nits.it_value.tv_nsec < 0 ||
+	    nits.it_value.tv_nsec >= 1000000000LL ||
+	    nits.it_interval.tv_sec < 0 || nits.it_interval.tv_nsec < 0 ||
+	    nits.it_interval.tv_nsec >= 1000000000LL)
+		return -L_EINVAL;
+
+	timer_lock();
+	if (!g_posix_timers[tid].in_use) {
+		timer_unlock();
+		return -L_EINVAL;
+	}
+	int is_alarm = g_posix_timers[tid].is_real_alarm;
+	uint64_t dclk = g_posix_timers[tid].dclk;
+	struct linux_itimerspec prev = g_posix_timers[tid].last_its;
+	g_posix_timers[tid].last_its = nits;
+	timer_unlock();
+
+	if ((flags & L_TIMER_ABSTIME) &&
+	    (nits.it_value.tv_sec != 0 || nits.it_value.tv_nsec != 0)) {
+		struct linux_timespec now;
+		if (dfly_syscall2(DFLY_SYS_clock_gettime, dclk,
+		    (uint64_t)(uintptr_t)&now) == 0) {
+			nits.it_value.tv_sec -= now.tv_sec;
+			nits.it_value.tv_nsec -= now.tv_nsec;
+			if (nits.it_value.tv_nsec < 0) {
+				nits.it_value.tv_sec -= 1;
+				nits.it_value.tv_nsec += 1000000000LL;
+			}
+			if (nits.it_value.tv_sec < 0 ||
+			    (nits.it_value.tv_sec == 0 &&
+			     nits.it_value.tv_nsec == 0)) {
+				nits.it_value.tv_sec = 0;
+				nits.it_value.tv_nsec = 1000LL;
+			}
+		}
+	}
+
+	if (is_alarm) {
+		struct dfly_itimerval64 nitv, oitv;
+		k_bzero(&nitv, sizeof(nitv));
+		k_bzero(&oitv, sizeof(oitv));
+		ts_to_tv_round_up(&nits.it_interval, &nitv.it_interval);
+		ts_to_tv_round_up(&nits.it_value, &nitv.it_value);
+		int64_t r = dfly_syscall3(DFLY_SYS_setitimer,
+		    0 /* ITIMER_REAL */, (uint64_t)(uintptr_t)&nitv,
+		    (old_ptr != 0) ? (uint64_t)(uintptr_t)&oitv : 0);
+		if (r < 0)
+			return bsd_neg_to_linux(r);
+		if (old_ptr != 0) {
+			struct linux_itimerspec oits;
+			tv_to_ts(&oitv.it_interval, &oits.it_interval);
+			tv_to_ts(&oitv.it_value, &oits.it_value);
+			k_memcpy((void *)(uintptr_t)old_ptr, &oits,
+			    sizeof(oits));
+		}
+		return 0;
+	}
+	if (old_ptr != 0)
+		k_memcpy((void *)(uintptr_t)old_ptr, &prev, sizeof(prev));
+	return 0;
+}
+
+int64_t
+handle_timer_gettime(int32_t tid, uint64_t curr_ptr)
+{
+	if (tid < 0 || tid >= POSIX_TIMERS_MAX)
+		return -L_EINVAL;
+	if (curr_ptr == 0)
+		return -L_EFAULT;
+	timer_lock();
+	if (!g_posix_timers[tid].in_use) {
+		timer_unlock();
+		return -L_EINVAL;
+	}
+	int is_alarm = g_posix_timers[tid].is_real_alarm;
+	timer_unlock();
+
+	struct linux_itimerspec oits;
+	k_bzero(&oits, sizeof(oits));
+	if (is_alarm) {
+		struct dfly_itimerval64 oitv;
+		k_bzero(&oitv, sizeof(oitv));
+		int64_t r = dfly_syscall2(DFLY_SYS_getitimer,
+		    0 /* ITIMER_REAL */, (uint64_t)(uintptr_t)&oitv);
+		if (r < 0)
+			return bsd_neg_to_linux(r);
+		tv_to_ts(&oitv.it_interval, &oits.it_interval);
+		tv_to_ts(&oitv.it_value, &oits.it_value);
+	}
+	k_memcpy((void *)(uintptr_t)curr_ptr, &oits, sizeof(oits));
+	return 0;
+}
+
+int64_t
+handle_timer_getoverrun(int32_t tid)
+{
+	if (tid < 0 || tid >= POSIX_TIMERS_MAX)
+		return -L_EINVAL;
+	timer_lock();
+	int ok = g_posix_timers[tid].in_use;
+	timer_unlock();
+	return ok ? 0 : -L_EINVAL;
+}
+
+int64_t
+handle_timer_delete(int32_t tid)
+{
+	if (tid < 0 || tid >= POSIX_TIMERS_MAX)
+		return -L_EINVAL;
+	timer_lock();
+	if (!g_posix_timers[tid].in_use) {
+		timer_unlock();
+		return -L_EINVAL;
+	}
+	int is_alarm = g_posix_timers[tid].is_real_alarm;
+	g_posix_timers[tid].in_use = 0;
+	timer_unlock();
+	if (is_alarm) {
+		struct dfly_itimerval64 z;
+		k_bzero(&z, sizeof(z));
+		dfly_syscall3(DFLY_SYS_setitimer, 0 /* ITIMER_REAL */,
+		    (uint64_t)(uintptr_t)&z, 0);
+	}
+	return 0;
 }

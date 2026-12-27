@@ -1151,6 +1151,46 @@ handle_epoll_wait(uint64_t epfd, uint64_t events_ptr, int32_t maxevents,
 	return r;
 }
 
+int64_t
+handle_epoll_pwait2(uint64_t epfd, uint64_t events_ptr, int32_t maxevents,
+    uint64_t ts_ptr, uint64_t sigmask_ptr, uint64_t sigsetsize)
+{
+	int32_t timeout_ms = -1;
+	if (ts_ptr != 0) {
+		struct linux_timespec ts;
+		k_memcpy(&ts, (const void *)(uintptr_t)ts_ptr, sizeof(ts));
+		if (ts.tv_sec < 0 || ts.tv_nsec < 0 ||
+		    ts.tv_nsec >= 1000000000LL)
+			return -L_EINVAL;
+		int64_t ms = ts.tv_sec * 1000LL +
+		    (ts.tv_nsec + 999999LL) / 1000000LL;
+		if (ms > 0x7fffffffLL)
+			ms = 0x7fffffffLL;
+		timeout_ms = (int32_t)ms;
+	}
+
+	int restore = 0;
+	struct dfly_sigset old_dmask;
+	if (sigmask_ptr != 0) {
+		if (sigsetsize != 8)
+			return -L_EINVAL;
+		uint64_t lmask = 0;
+		k_memcpy(&lmask, (const void *)(uintptr_t)sigmask_ptr, 8);
+		struct dfly_sigset new_dmask;
+		linux_sigset_to_dfly(lmask, &new_dmask);
+		if (dfly_syscall3(DFLY_SYS_sigprocmask, DFLY_SIG_SETMASK,
+		    (uint64_t)(uintptr_t)&new_dmask,
+		    (uint64_t)(uintptr_t)&old_dmask) == 0)
+			restore = 1;
+	}
+
+	int64_t r = handle_epoll_wait(epfd, events_ptr, maxevents, timeout_ms);
+	if (restore)
+		dfly_syscall3(DFLY_SYS_sigprocmask, DFLY_SIG_SETMASK,
+		    (uint64_t)(uintptr_t)&old_dmask, 0);
+	return r;
+}
+
 
 int64_t
 handle_poll(uint64_t fds_ptr, uint64_t nfds, uint64_t timeout_ms)

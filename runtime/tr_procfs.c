@@ -241,10 +241,135 @@ emit_stat(int64_t fd)
 	fb_flush_fd(fd, &fb);
 }
 
+static void
+emit_uptime(int64_t fd)
+{
+	struct linux_timespec ts;
+	k_bzero(&ts, sizeof(ts));
+	dfly_syscall2(DFLY_SYS_clock_gettime, DFLY_CLOCK_UPTIME,
+	    (uint64_t)(uintptr_t)&ts);
+	if (ts.tv_sec < 0)
+		ts.tv_sec = 0;
+	int64_t cs = ts.tv_nsec / 10000000LL;
+	if (cs < 0 || cs > 99)
+		cs = 0;
+	struct fmt_buf fb;
+	fb.len = 0;
+	fb_i64(&fb, ts.tv_sec); fb_ch(&fb, '.');
+	if (cs < 10) fb_ch(&fb, '0');
+	fb_i64(&fb, cs); fb_ch(&fb, ' ');
+	fb_i64(&fb, ts.tv_sec); fb_ch(&fb, '.');
+	if (cs < 10) fb_ch(&fb, '0');
+	fb_i64(&fb, cs); fb_ch(&fb, '\n');
+	fb_flush_fd(fd, &fb);
+}
+
+static void
+emit_proc_stat(int64_t fd)
+{
+	int32_t ncpu = (int32_t)sysctl_u64(DFLY_CTL_HW, DFLY_HW_NCPU, 4);
+	if (ncpu < 1) ncpu = 1;
+	if (ncpu > 128) ncpu = 128;
+
+	struct linux_timespec rt, up;
+	k_bzero(&rt, sizeof(rt));
+	k_bzero(&up, sizeof(up));
+	dfly_syscall2(DFLY_SYS_clock_gettime, DFLY_CLOCK_REALTIME,
+	    (uint64_t)(uintptr_t)&rt);
+	dfly_syscall2(DFLY_SYS_clock_gettime, DFLY_CLOCK_UPTIME,
+	    (uint64_t)(uintptr_t)&up);
+	int64_t btime = rt.tv_sec - up.tv_sec;
+	if (btime < 0) btime = 0;
+
+	struct fmt_buf fb;
+	fb.len = 0;
+	fb_str(&fb, "cpu  0 0 0 0 0 0 0 0 0 0\n");
+	fb_flush_fd(fd, &fb);
+	for (int32_t i = 0; i < ncpu; i++) {
+		fb.len = 0;
+		fb_str(&fb, "cpu");
+		fb_i64(&fb, i);
+		fb_str(&fb, " 0 0 0 0 0 0 0 0 0 0\n");
+		fb_flush_fd(fd, &fb);
+	}
+	fb.len = 0;
+	fb_str(&fb, "btime "); fb_i64(&fb, btime);
+	fb_str(&fb, "\nprocesses 1\nprocs_running 1\nprocs_blocked 0\n");
+	fb_flush_fd(fd, &fb);
+}
+
+static void
+fb_hex_raw(struct fmt_buf *fb, uint64_t v)
+{
+	char tmp[20];
+	int i = 0;
+	if (v == 0) {
+		fb_ch(fb, '0');
+		return;
+	}
+	while (v > 0 && i < 20) {
+		int d = (int)(v & 0xf);
+		tmp[i++] = (char)(d < 10 ? ('0' + d) : ('a' + d - 10));
+		v >>= 4;
+	}
+	while (i > 0)
+		fb_ch(fb, tmp[--i]);
+}
+
+static void
+emit_maps(int64_t fd)
+{
+	struct fmt_buf fb;
+	if (g_brk_base != 0 && g_brk_cur >= g_brk_base) {
+		uint64_t end = (g_brk_cur > g_brk_base) ?
+		    g_brk_cur : (g_brk_base + 4096ULL);
+		fb.len = 0;
+		fb_hex_raw(&fb, g_brk_base); fb_ch(&fb, '-');
+		fb_hex_raw(&fb, end);
+		fb_str(&fb, " rw-p 00000000 00:00 0 [heap]\n");
+		fb_flush_fd(fd, &fb);
+	}
+	if (g_vdso_base != 0 && g_vdso_size != 0) {
+		fb.len = 0;
+		fb_hex_raw(&fb, g_vdso_base); fb_ch(&fb, '-');
+		fb_hex_raw(&fb, g_vdso_base + g_vdso_size);
+		fb_str(&fb, " r-xp 00000000 00:00 0 [vdso]\n");
+		fb_flush_fd(fd, &fb);
+	}
+	if (g_stack_lo != 0 && g_stack_hi > g_stack_lo) {
+		fb.len = 0;
+		fb_hex_raw(&fb, g_stack_lo); fb_ch(&fb, '-');
+		fb_hex_raw(&fb, g_stack_hi);
+		fb_str(&fb, " rw-p 00000000 00:00 0 [stack]\n");
+		fb_flush_fd(fd, &fb);
+	}
+}
+
+static void
+emit_sys_cpu_range(int64_t fd)
+{
+	int32_t ncpu = (int32_t)sysctl_u64(DFLY_CTL_HW, DFLY_HW_NCPU, 4);
+	if (ncpu < 1) ncpu = 1;
+	if (ncpu > 128) ncpu = 128;
+	struct fmt_buf fb;
+	fb.len = 0;
+	if (ncpu == 1) {
+		fb_str(&fb, "0\n");
+	} else {
+		fb_str(&fb, "0-");
+		fb_i64(&fb, ncpu - 1);
+		fb_ch(&fb, '\n');
+	}
+	fb_flush_fd(fd, &fb);
+}
+
 int
 try_open_proc_virtual(const char *path, uint64_t lflags, int64_t *out_fd)
 {
-	if (path == NULL || !k_starts_with(path, "/proc/"))
+	if (path == NULL)
+		return 0;
+	if (!k_starts_with(path, "/proc/") &&
+	    !k_starts_with(path, "/sys/devices/system/cpu/"))
 		return 0;
 
 	int kind = 0;
@@ -263,6 +388,16 @@ try_open_proc_virtual(const char *path, uint64_t lflags, int64_t *out_fd)
 	else if (k_streq(path, "/proc/mounts") ||
 	    match_proc_self_file(path, "mounts"))
 		kind = 7;
+	else if (k_streq(path, "/proc/uptime"))
+		kind = 8;
+	else if (k_streq(path, "/proc/stat"))
+		kind = 9;
+	else if (match_proc_self_file(path, "maps"))
+		kind = 10;
+	else if (k_streq(path, "/sys/devices/system/cpu/online") ||
+	    k_streq(path, "/sys/devices/system/cpu/possible") ||
+	    k_streq(path, "/sys/devices/system/cpu/present"))
+		kind = 11;
 	else
 		return 0;
 
@@ -293,6 +428,10 @@ try_open_proc_virtual(const char *path, uint64_t lflags, int64_t *out_fd)
 		write_all(fd, mnt_txt, sizeof(mnt_txt) - 1);
 		break;
 	}
+	case 8: emit_uptime(fd); break;
+	case 9: emit_proc_stat(fd); break;
+	case 10: emit_maps(fd); break;
+	case 11: emit_sys_cpu_range(fd); break;
 	}
 
 	dfly_syscall4(DFLY_SYS_lseek, (uint64_t)fd, 0, 0, 0 /* SEEK_SET */);

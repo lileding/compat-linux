@@ -394,6 +394,53 @@ handle_rt_sigprocmask(uint64_t lhow, uint64_t set_ptr, uint64_t oldset_ptr,
 }
 
 int64_t
+handle_rt_sigpending(uint64_t set_ptr, uint64_t sigsetsize)
+{
+	if (sigsetsize != 8)
+		return -L_EINVAL;
+	if (set_ptr == 0)
+		return -L_EFAULT;
+	struct dfly_sigset dset;
+	k_bzero(&dset, sizeof(dset));
+	int64_t r = dfly_syscall1(DFLY_SYS_sigpending,
+	    (uint64_t)(uintptr_t)&dset);
+	if (r < 0)
+		return bsd_neg_to_linux(r);
+	uint64_t lset = dfly_sigset_to_linux(&dset);
+	k_memcpy((void *)(uintptr_t)set_ptr, &lset, 8);
+	return 0;
+}
+
+int64_t
+handle_rt_sigtimedwait(uint64_t uthese_ptr, uint64_t uinfo_ptr,
+    uint64_t uts_ptr, uint64_t sigsetsize)
+{
+	if (sigsetsize != 8)
+		return -L_EINVAL;
+	if (uthese_ptr == 0)
+		return -L_EFAULT;
+	uint64_t lmask = 0;
+	k_memcpy(&lmask, (const void *)(uintptr_t)uthese_ptr, 8);
+	struct dfly_sigset dset;
+	linux_sigset_to_dfly(lmask, &dset);
+	struct dfly_siginfo dsi;
+	k_bzero(&dsi, sizeof(dsi));
+	int64_t r = dfly_syscall3(DFLY_SYS_sigtimedwait,
+	    (uint64_t)(uintptr_t)&dset, (uint64_t)(uintptr_t)&dsi, uts_ptr);
+	if (r < 0)
+		return bsd_neg_to_linux(r);
+	int lsig = dfly_sig_to_linux((int)r);
+	if (lsig <= 0)
+		lsig = (int)r;
+	if (uinfo_ptr != 0) {
+		struct linux_siginfo lsi;
+		fill_linux_siginfo(lsig, &dsi, &lsi);
+		k_memcpy((void *)(uintptr_t)uinfo_ptr, &lsi, sizeof(lsi));
+	}
+	return (int64_t)lsig;
+}
+
+int64_t
 handle_sigaltstack(struct sud_uframe *uf, uint64_t ss_ptr, uint64_t oss_ptr)
 {
 	if (oss_ptr != 0) {

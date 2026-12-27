@@ -509,6 +509,172 @@ if grep -qE '\[sud\] sys=(96|201|228|229|309)\(' "$TMPDIR/vdso.err"; then
 fi
 echo "Stage I PASS"
 
+echo "=== Stage J: modern syscalls + /proc & /sys ==="
+cat > "$TMPDIR/modern_test.c" <<'EOF'
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t got_alrm = 0;
+static void on_alrm(int sig) { (void)sig; got_alrm = 1; }
+
+static int read_file_str(const char *path, char *buf, size_t sz) {
+	int fd = open(path, O_RDONLY);
+	if (fd < 0) return -1;
+	ssize_t n = read(fd, buf, sz - 1);
+	close(fd);
+	if (n <= 0) return -1;
+	buf[n] = '\0';
+	return (int)n;
+}
+
+int main(int argc, char **argv) {
+	if (argc < 2) return 1;
+	const char *testfile = argv[1];
+
+	/* 1. statx */
+	struct statx sx;
+	memset(&sx, 0, sizeof(sx));
+	if (statx(AT_FDCWD, testfile, AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS, &sx) != 0) return 2;
+	if (!S_ISREG(sx.stx_mode) || sx.stx_size != 5) return 3;
+	int sfd = open(testfile, O_RDONLY);
+	if (sfd < 0) return 4;
+	memset(&sx, 0, sizeof(sx));
+	if (statx(sfd, "", AT_EMPTY_PATH, STATX_BASIC_STATS, &sx) != 0 || sx.stx_size != 5) return 5;
+	close(sfd);
+
+	/* 2. epoll_pwait2 */
+	int pfd[2];
+	if (pipe(pfd) != 0) return 6;
+	int ep = epoll_create1(0);
+	if (ep < 0) return 7;
+	struct epoll_event ev;
+	ev.events = EPOLLIN;
+	ev.data.u64 = 42;
+	if (epoll_ctl(ep, EPOLL_CTL_ADD, pfd[0], &ev) != 0) return 8;
+	struct timespec tmo = { 0, 20000000 };
+	if (epoll_pwait2(ep, &ev, 1, &tmo, NULL) != 0) return 9;
+	if (write(pfd[1], "x", 1) != 1) return 10;
+	if (epoll_pwait2(ep, &ev, 1, &tmo, NULL) != 1 || ev.data.u64 != 42) return 11;
+	close(ep); close(pfd[0]); close(pfd[1]);
+
+	/* 3. recvmmsg */
+	int rx = socket(AF_INET, SOCK_DGRAM, 0);
+	int tx = socket(AF_INET, SOCK_DGRAM, 0);
+	if (rx < 0 || tx < 0) return 12;
+	struct sockaddr_in addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_family = AF_INET;
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (bind(rx, (struct sockaddr *)&addr, sizeof(addr)) != 0) return 13;
+	socklen_t alen = sizeof(addr);
+	if (getsockname(rx, (struct sockaddr *)&addr, &alen) != 0) return 14;
+	if (sendto(tx, "one", 3, 0, (struct sockaddr *)&addr, sizeof(addr)) != 3) return 15;
+	if (sendto(tx, "two", 3, 0, (struct sockaddr *)&addr, sizeof(addr)) != 3) return 16;
+	char b1[16], b2[16];
+	struct iovec iv[2] = { { b1, sizeof(b1) }, { b2, sizeof(b2) } };
+	struct mmsghdr mm[2];
+	memset(mm, 0, sizeof(mm));
+	mm[0].msg_hdr.msg_iov = &iv[0]; mm[0].msg_hdr.msg_iovlen = 1;
+	mm[1].msg_hdr.msg_iov = &iv[1]; mm[1].msg_hdr.msg_iovlen = 1;
+	struct timespec rtmo = { 1, 0 };
+	int rn = recvmmsg(rx, mm, 2, 0, &rtmo);
+	if (rn != 2 || mm[0].msg_len != 3 || mm[1].msg_len != 3 ||
+	    memcmp(b1, "one", 3) != 0 || memcmp(b2, "two", 3) != 0) return 17;
+	close(rx); close(tx);
+
+	/* 4. sigpending + sigtimedwait */
+	sigset_t set, oldset, pend;
+	sigemptyset(&set);
+	sigaddset(&set, SIGUSR1);
+	if (sigprocmask(SIG_BLOCK, &set, &oldset) != 0) return 18;
+	if (kill(getpid(), SIGUSR1) != 0) return 19;
+	sigemptyset(&pend);
+	if (sigpending(&pend) != 0 || !sigismember(&pend, SIGUSR1)) return 20;
+	siginfo_t si;
+	struct timespec stmo = { 1, 0 };
+	if (sigtimedwait(&set, &si, &stmo) != SIGUSR1) return 21;
+	if (sigprocmask(SIG_SETMASK, &oldset, NULL) != 0) return 22;
+
+	/* 5. POSIX timer_create / timer_settime / timer_gettime / timer_delete */
+	struct sigaction sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = on_alrm;
+	if (sigaction(SIGALRM, &sa, NULL) != 0) return 23;
+	timer_t tid;
+	if (timer_create(CLOCK_REALTIME, NULL, &tid) != 0) return 24;
+	struct itimerspec its, cur;
+	memset(&its, 0, sizeof(its));
+	its.it_value.tv_nsec = 50000000;
+	if (timer_settime(tid, 0, &its, NULL) != 0) return 25;
+	if (timer_gettime(tid, &cur) != 0) return 26;
+	for (int i = 0; i < 40 && !got_alrm; i++) usleep(10000);
+	if (!got_alrm) return 27;
+	if (timer_delete(tid) != 0) return 28;
+
+	/* 6. getpriority / setpriority */
+	errno = 0;
+	int p0 = getpriority(PRIO_PROCESS, 0);
+	if (errno != 0 || p0 != 0) return 29;
+	if (setpriority(PRIO_PROCESS, 0, 1) != 0) return 30;
+	errno = 0;
+	int p1 = getpriority(PRIO_PROCESS, 0);
+	if (errno != 0 || p1 != 1) return 31;
+
+	/* 7. membarrier */
+	if (syscall(SYS_membarrier, 0, 0) <= 0) return 32;
+	if (syscall(SYS_membarrier, 1, 0) != 0) return 33;
+
+	/* 8. sched_getaffinity / sched_setaffinity */
+	cpu_set_t cpus;
+	CPU_ZERO(&cpus);
+	if (sched_getaffinity(0, sizeof(cpus), &cpus) != 0 || CPU_COUNT(&cpus) < 1) return 34;
+	if (sched_setaffinity(0, sizeof(cpus), &cpus) != 0) return 35;
+
+	/* 9. /proc/uptime, /proc/stat, /proc/self/maps, /sys/devices/system/cpu/online */
+	char buf[4096];
+	if (read_file_str("/proc/uptime", buf, sizeof(buf)) <= 0 || strchr(buf, '.') == NULL) return 36;
+	if (read_file_str("/proc/stat", buf, sizeof(buf)) <= 0 || strstr(buf, "btime ") == NULL) return 37;
+	if (read_file_str("/proc/self/maps", buf, sizeof(buf)) <= 0 ||
+	    strstr(buf, "[heap]") == NULL || strstr(buf, "[vdso]") == NULL) return 38;
+	if (read_file_str("/sys/devices/system/cpu/online", buf, sizeof(buf)) <= 0) return 39;
+
+	printf("MODERN_STAGE_OK cpus=%d online=%s", CPU_COUNT(&cpus), buf);
+	return 0;
+}
+EOF
+printf 'hello' > "$TMPDIR/statx_sample.txt"
+run_cl "$ROOT/usr/bin/gcc" -O2 "$TMPDIR/modern_test.c" -lrt -o "$TMPDIR/modern_test"
+run_cl "$TMPDIR/modern_test" "$TMPDIR/statx_sample.txt" | grep -q "^MODERN_STAGE_OK "
+set +e
+env -i PATH="$CLEAN_PATH" HOME="${HOME:-/}" "$CL" -r "$ROOT" \
+	"$ROOT/usr/bin/timeout" 0.1 "$ROOT/bin/sleep" 5 >"$TMPDIR/tmo.out" 2>"$TMPDIR/tmo.err"
+tmo_rc=$?
+set -e
+[ "$tmo_rc" -eq 124 ]
+cat "$TMPDIR/tmo.err" >> "$ERR_LOG"
+if grep -q "UNIMPLEMENTED" "$TMPDIR/tmo.err"; then
+	echo "FAIL: UNIMPLEMENTED syscall during GNU timeout:" >&2
+	cat "$TMPDIR/tmo.err" >&2
+	exit 1
+fi
+ncpu_out=$(run_cl "$ROOT/usr/bin/nproc")
+[ "$ncpu_out" -ge 1 ]
+echo "Stage J PASS (nproc=$ncpu_out)"
+
 if grep -q "UNIMPLEMENTED" "$ERR_LOG"; then
 	echo "FAIL: UNIMPLEMENTED syscall detected:" >&2
 	grep "UNIMPLEMENTED" "$ERR_LOG" >&2

@@ -873,6 +873,13 @@ sud_handle_syscall(struct sud_uframe *uf)
 	case L_SYS_capset:
 		ret = (uf->rdi == 0) ? -L_EFAULT : 0;
 		break;
+	case L_SYS_rt_sigpending:
+		ret = handle_rt_sigpending(uf->rdi, uf->rsi);
+		break;
+	case L_SYS_rt_sigtimedwait:
+		ret = handle_rt_sigtimedwait(uf->rdi, uf->rsi, uf->rdx,
+		    uf->r10);
+		break;
 	case L_SYS_rt_sigsuspend: {
 		if (uf->rsi != 8 || uf->rdi == 0) {
 			ret = (uf->rdi == 0) ? -L_EFAULT : -L_EINVAL;
@@ -984,6 +991,58 @@ sud_handle_syscall(struct sud_uframe *uf)
 	case L_SYS_sched_getscheduler:
 		ret = 0; /* SCHED_OTHER */
 		break;
+	case L_SYS_getpriority: {
+		int64_t prio = 0;
+		uint8_t err = 0;
+		__asm__ __volatile__(
+		    "syscall\n\t"
+		    "setc %1"
+		    : "=a"(prio), "=qm"(err)
+		    : "a"((uint64_t)DFLY_SYS_getpriority), "D"(uf->rdi),
+		      "S"(uf->rsi)
+		    : "rcx", "r11", "memory");
+		if (err)
+			ret = bsd_neg_to_linux(-prio);
+		else
+			ret = 20 - prio;
+		break;
+	}
+	case L_SYS_setpriority:
+		ret = bsd_neg_to_linux(dfly_syscall3(DFLY_SYS_setpriority,
+		    uf->rdi, uf->rsi, uf->rdx));
+		break;
+	case L_SYS_mlock:
+		ret = bsd_neg_to_linux(
+		    dfly_syscall2(DFLY_SYS_mlock, uf->rdi, uf->rsi));
+		break;
+	case L_SYS_munlock:
+		ret = bsd_neg_to_linux(
+		    dfly_syscall2(DFLY_SYS_munlock, uf->rdi, uf->rsi));
+		break;
+	case L_SYS_mlockall:
+		if (uf->rdi & ~(uint64_t)(L_MCL_CURRENT | L_MCL_FUTURE)) {
+			ret = -L_EINVAL;
+		} else {
+			uint64_t dflags = 0;
+			if (uf->rdi & L_MCL_CURRENT)
+				dflags |= DFLY_MCL_CURRENT;
+			if (uf->rdi & L_MCL_FUTURE)
+				dflags |= DFLY_MCL_FUTURE;
+			ret = bsd_neg_to_linux(
+			    dfly_syscall1(DFLY_SYS_mlockall, dflags));
+		}
+		break;
+	case L_SYS_munlockall:
+		ret = bsd_neg_to_linux(dfly_syscall0(DFLY_SYS_munlockall));
+		break;
+	case L_SYS_sched_setaffinity:
+		if (uf->rsi == 0)
+			ret = -L_EINVAL;
+		else if (uf->rdx == 0)
+			ret = -L_EFAULT;
+		else
+			ret = 0;
+		break;
 	case L_SYS_sched_getaffinity: {
 		if (uf->rdx == 0) {
 			ret = -L_EFAULT;
@@ -991,12 +1050,43 @@ sud_handle_syscall(struct sud_uframe *uf)
 			ret = -L_EINVAL;
 		} else {
 			size_t sz = (size_t)uf->rsi;
-			k_bzero((void *)(uintptr_t)uf->rdx, sz);
-			*(uint8_t *)(uintptr_t)uf->rdx = 0x1;
+			int32_t ncpu = 1;
+			int mib[2] = { 6 /* CTL_HW */, 3 /* HW_NCPU */ };
+			size_t mlen = sizeof(ncpu);
+			if (dfly_syscall6(DFLY_SYS___sysctl,
+			    (uint64_t)(uintptr_t)mib, 2,
+			    (uint64_t)(uintptr_t)&ncpu,
+			    (uint64_t)(uintptr_t)&mlen, 0, 0) != 0 || ncpu < 1)
+				ncpu = 1;
+			if (ncpu > 128)
+				ncpu = 128;
+			size_t maxbits = sz * 8U;
+			if ((size_t)ncpu > maxbits)
+				ncpu = (int32_t)maxbits;
+			uint8_t *dst = (uint8_t *)(uintptr_t)uf->rdx;
+			k_bzero(dst, sz);
+			for (int32_t i = 0; i < ncpu; i++)
+				dst[i >> 3] |= (uint8_t)(1U << (i & 7));
 			ret = (sz >= 8) ? 8 : (int64_t)sz;
 		}
 		break;
 	}
+	case L_SYS_timer_create:
+		ret = handle_timer_create(uf->rdi, uf->rsi, uf->rdx);
+		break;
+	case L_SYS_timer_settime:
+		ret = handle_timer_settime((int32_t)uf->rdi, uf->rsi,
+		    uf->rdx, uf->r10);
+		break;
+	case L_SYS_timer_gettime:
+		ret = handle_timer_gettime((int32_t)uf->rdi, uf->rsi);
+		break;
+	case L_SYS_timer_getoverrun:
+		ret = handle_timer_getoverrun((int32_t)uf->rdi);
+		break;
+	case L_SYS_timer_delete:
+		ret = handle_timer_delete((int32_t)uf->rdi);
+		break;
 	case L_SYS_epoll_create:
 		if ((int32_t)uf->rdi <= 0)
 			ret = -L_EINVAL;
@@ -1031,9 +1121,29 @@ sud_handle_syscall(struct sud_uframe *uf)
 		dfly_syscall1(DFLY_SYS_exit, uf->rdi);
 		break;
 	case L_SYS_epoll_wait:
-	case L_SYS_epoll_pwait:
 		ret = handle_epoll_wait(uf->rdi, uf->rsi, (int32_t)uf->rdx,
 		    (int32_t)uf->r10);
+		break;
+	case L_SYS_epoll_pwait:
+		if (uf->r8 != 0) {
+			int32_t tms = (int32_t)uf->r10;
+			struct linux_timespec ts;
+			uint64_t tp = 0;
+			if (tms >= 0) {
+				ts.tv_sec = tms / 1000;
+				ts.tv_nsec = (int64_t)(tms % 1000) * 1000000LL;
+				tp = (uint64_t)(uintptr_t)&ts;
+			}
+			ret = handle_epoll_pwait2(uf->rdi, uf->rsi,
+			    (int32_t)uf->rdx, tp, uf->r8, uf->r9);
+		} else {
+			ret = handle_epoll_wait(uf->rdi, uf->rsi,
+			    (int32_t)uf->rdx, (int32_t)uf->r10);
+		}
+		break;
+	case L_SYS_epoll_pwait2:
+		ret = handle_epoll_pwait2(uf->rdi, uf->rsi, (int32_t)uf->rdx,
+		    uf->r10, uf->r8, uf->r9);
 		break;
 	case L_SYS_epoll_ctl:
 		ret = handle_epoll_ctl(uf->rdi, uf->rsi, uf->rdx, uf->r10);
@@ -1273,6 +1383,18 @@ sud_handle_syscall(struct sud_uframe *uf)
 	case L_SYS_set_robust_list:
 		ret = 0;
 		break;
+	case L_SYS_get_robust_list:
+		if ((int32_t)uf->rdi != 0 &&
+		    (int64_t)(int32_t)uf->rdi != dfly_syscall0(DFLY_SYS_getpid)) {
+			ret = -L_ESRCH;
+		} else if (uf->rsi == 0 || uf->rdx == 0) {
+			ret = -L_EFAULT;
+		} else {
+			*(uint64_t *)(uintptr_t)uf->rsi = 0;
+			*(uint64_t *)(uintptr_t)uf->rdx = 0;
+			ret = 0;
+		}
+		break;
 	case L_SYS_splice:
 		ret = handle_copy_file_range((int64_t)uf->rdi, uf->rsi,
 		    (int64_t)uf->rdx, uf->r10, uf->r8, 0);
@@ -1333,6 +1455,10 @@ sud_handle_syscall(struct sud_uframe *uf)
 		break;
 	case L_SYS_sendmmsg:
 		ret = handle_sendmmsg(uf->rdi, uf->rsi, uf->rdx, uf->r10);
+		break;
+	case L_SYS_recvmmsg:
+		ret = handle_recvmmsg(uf->rdi, uf->rsi, uf->rdx, uf->r10,
+		    uf->r8);
 		break;
 	case L_SYS_getrandom:
 		ret = bsd_neg_to_linux(
@@ -1457,8 +1583,16 @@ sud_handle_syscall(struct sud_uframe *uf)
 		ret = handle_close_range((uint32_t)uf->rdi,
 		    (uint32_t)uf->rsi, (uint32_t)uf->rdx);
 		break;
+	case L_SYS_membarrier:
+		if ((int32_t)uf->rdi == 0)
+			ret = 0x1f;
+		else {
+			__sync_synchronize();
+			ret = 0;
+		}
+		break;
 	case L_SYS_statx:
-		ret = -L_ENOSYS;
+		ret = handle_statx(uf->rdi, uf->rsi, uf->rdx, uf->r10, uf->r8);
 		break;
 	case L_SYS_rseq:
 		ret = -L_ENOSYS;

@@ -146,7 +146,16 @@
 #define DFLY_SYS_sigaction	342
 #define DFLY_SYS_sigpending	343
 #define DFLY_SYS_sigreturn	344
+#define DFLY_SYS_sigtimedwait	345
+#define DFLY_SYS_mlock		203
+#define DFLY_SYS_munlock	204
+#define DFLY_SYS_mlockall	324
+#define DFLY_SYS_munlockall	325
+#define DFLY_SYS_lwp_setaffinity 544
 #define DFLY_SYS_closefrom	474
+
+#define DFLY_MCL_CURRENT	0x0001
+#define DFLY_MCL_FUTURE		0x0002
 
 /* DragonFly mman constants */
 #define DFLY_MAP_SHARED		0x0001

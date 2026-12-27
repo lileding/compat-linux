@@ -1650,6 +1650,57 @@ handle_recvmsg(uint64_t fd, uint64_t msg_ptr, uint64_t lflags)
 	return r;
 }
 
+int64_t
+handle_recvmmsg(uint64_t fd, uint64_t msgvec_ptr, uint64_t vlen,
+    uint64_t lflags, uint64_t ts_ptr)
+{
+	if (vlen == 0)
+		return 0;
+	if (msgvec_ptr == 0)
+		return -L_EFAULT;
+	if (vlen > 1024)
+		vlen = 1024;
+
+	int64_t timeout_ms = -1;
+	if (ts_ptr != 0) {
+		struct linux_timespec ts;
+		k_memcpy(&ts, (const void *)(uintptr_t)ts_ptr, sizeof(ts));
+		if (ts.tv_sec < 0 || ts.tv_nsec < 0 ||
+		    ts.tv_nsec >= 1000000000LL)
+			return -L_EINVAL;
+		timeout_ms = ts.tv_sec * 1000LL +
+		    (ts.tv_nsec + 999999LL) / 1000000LL;
+		if (timeout_ms > 0x7fffffffLL)
+			timeout_ms = 0x7fffffffLL;
+	}
+
+	if (!(lflags & L_MSG_DONTWAIT) && timeout_ms >= 0) {
+		struct dfly_pollfd pfd;
+		pfd.fd = (int32_t)fd;
+		pfd.events = DFLY_POLLIN;
+		pfd.revents = 0;
+		int64_t pr = handle_poll((uint64_t)(uintptr_t)&pfd, 1,
+		    (uint64_t)timeout_ms);
+		if (pr <= 0)
+			return pr;
+	}
+
+	struct linux_mmsghdr *vec =
+	    (struct linux_mmsghdr *)(uintptr_t)msgvec_ptr;
+	uint64_t base_flags = lflags & ~(uint64_t)L_MSG_WAITFORONE;
+	uint64_t recvd = 0;
+	for (uint64_t i = 0; i < vlen; i++) {
+		uint64_t mf = base_flags | ((i > 0) ? L_MSG_DONTWAIT : 0);
+		int64_t r = handle_recvmsg(fd,
+		    (uint64_t)(uintptr_t)&vec[i].msg_hdr, mf);
+		if (r < 0)
+			return (recvd > 0) ? (int64_t)recvd : r;
+		vec[i].msg_len = (uint32_t)r;
+		recvd++;
+	}
+	return (int64_t)recvd;
+}
+
 void
 nl_reset_lock_after_fork(void)
 {

@@ -340,6 +340,16 @@ resolve_chroot_path(int64_t dfd, const char *path, char *out, size_t outsz,
 				*resolved_abs = 1;
 			return 0;
 		}
+		if (is_last &&
+		    (k_streq(res, "/sys/devices/system/cpu/online") ||
+		     k_streq(res, "/sys/devices/system/cpu/possible") ||
+		     k_streq(res, "/sys/devices/system/cpu/present"))) {
+			k_strlcpy(out, res, outsz);
+			*result = out;
+			if (resolved_abs != NULL)
+				*resolved_abs = 1;
+			return 0;
+		}
 
 		if (!is_last || follow_last) {
 			char hostbuf[512];
@@ -711,6 +721,67 @@ handle_newfstatat(uint64_t dfd, uint64_t path_ptr, uint64_t buf_ptr,
 		ddfd = DFLY_AT_FDCWD;
 	return handle_stat_common(DFLY_SYS_fstatat, ddfd,
 	    (uint64_t)(uintptr_t)path, buf_ptr, dflags, 1);
+}
+
+int64_t
+handle_statx(uint64_t dfd, uint64_t path_ptr, uint64_t lflags,
+    uint64_t mask, uint64_t buf_ptr)
+{
+	(void)mask;
+	const char *path = (const char *)(uintptr_t)path_ptr;
+	if (path == NULL || buf_ptr == 0)
+		return -L_EFAULT;
+
+	struct dfly_stat ds;
+	int64_t r;
+	if ((lflags & L_AT_EMPTY_PATH) && path[0] == 0) {
+		r = dfly_syscall2(DFLY_SYS_fstat, (uint64_t)(int32_t)dfd,
+		    (uint64_t)(uintptr_t)&ds);
+	} else {
+		uint64_t dflags = 0;
+		int nofollow = (lflags & L_AT_SYMLINK_NOFOLLOW) ? 1 : 0;
+		if (nofollow)
+			dflags |= DFLY_AT_SYMLINK_NOFOLLOW;
+		char rbuf[512];
+		uint64_t ddfd = trans_dirfd((int64_t)dfd);
+		int rabs = 0;
+		int rerr = resolve_guest_path((int64_t)dfd, path, rbuf,
+		    sizeof(rbuf), RGP_READ | (nofollow ? RGP_NOFOLLOW : 0),
+		    &path, &rabs);
+		if (rerr < 0)
+			return rerr;
+		if (rabs)
+			ddfd = DFLY_AT_FDCWD;
+		r = dfly_syscall4(DFLY_SYS_fstatat, ddfd,
+		    (uint64_t)(uintptr_t)path, (uint64_t)(uintptr_t)&ds,
+		    dflags);
+	}
+	if (r < 0)
+		return bsd_neg_to_linux(r);
+
+	struct linux_statx sx;
+	k_bzero(&sx, sizeof(sx));
+	sx.stx_mask = L_STATX_BASIC_STATS;
+	sx.stx_blksize = (uint32_t)ds.st_blksize;
+	sx.stx_nlink = (uint32_t)ds.st_nlink;
+	sx.stx_uid = (g_fake_root && ds.st_uid == g_host_uid) ? 0 : ds.st_uid;
+	sx.stx_gid = (g_fake_root && ds.st_gid == g_host_gid) ? 0 : ds.st_gid;
+	sx.stx_mode = (uint16_t)ds.st_mode;
+	sx.stx_ino = ds.st_ino;
+	sx.stx_size = (uint64_t)ds.st_size;
+	sx.stx_blocks = (uint64_t)ds.st_blocks;
+	sx.stx_atime.tv_sec = ds.st_atim_sec;
+	sx.stx_atime.tv_nsec = (uint32_t)ds.st_atim_nsec;
+	sx.stx_mtime.tv_sec = ds.st_mtim_sec;
+	sx.stx_mtime.tv_nsec = (uint32_t)ds.st_mtim_nsec;
+	sx.stx_ctime.tv_sec = ds.st_ctim_sec;
+	sx.stx_ctime.tv_nsec = (uint32_t)ds.st_ctim_nsec;
+	sx.stx_dev_major = (uint32_t)((ds.st_dev >> 8) & 0xffU);
+	sx.stx_dev_minor = (uint32_t)(ds.st_dev & 0xffU);
+	sx.stx_rdev_major = (uint32_t)((ds.st_rdev >> 8) & 0xffU);
+	sx.stx_rdev_minor = (uint32_t)(ds.st_rdev & 0xffU);
+	k_memcpy((void *)(uintptr_t)buf_ptr, &sx, sizeof(sx));
+	return 0;
 }
 
 static int64_t

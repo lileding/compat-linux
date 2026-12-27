@@ -30,6 +30,10 @@ extern uint32_t g_fake_groups[32];
 extern int g_fake_ngroups;
 extern uint64_t g_excl_lo;
 extern uint64_t g_excl_hi;
+extern uint64_t g_vdso_base;
+extern uint64_t g_vdso_size;
+extern uint64_t g_stack_lo;
+extern uint64_t g_stack_hi;
 
 struct fmt_buf {
 	char buf[240];
@@ -102,6 +106,8 @@ int64_t handle_stat_common(uint64_t dfly_sys, uint64_t a1, uint64_t a2,
     uint64_t linux_buf, uint64_t a4, int has_4);
 int64_t handle_newfstatat(uint64_t dfd, uint64_t path_ptr, uint64_t buf_ptr,
     uint64_t lflags);
+int64_t handle_statx(uint64_t dfd, uint64_t path_ptr, uint64_t lflags,
+    uint64_t mask, uint64_t buf_ptr);
 int64_t handle_readlink(uint64_t path_ptr, uint64_t buf_ptr, uint64_t bufsiz);
 int64_t handle_readlinkat(uint64_t dfd, uint64_t path_ptr, uint64_t buf_ptr,
     uint64_t bufsiz);
@@ -140,6 +146,9 @@ int64_t handle_epoll_ctl(uint64_t epfd, uint64_t op, uint64_t fd,
     uint64_t ev_ptr);
 int64_t handle_epoll_wait(uint64_t epfd, uint64_t events_ptr,
     int32_t maxevents, int32_t timeout_ms);
+int64_t handle_epoll_pwait2(uint64_t epfd, uint64_t events_ptr,
+    int32_t maxevents, uint64_t ts_ptr, uint64_t sigmask_ptr,
+    uint64_t sigsetsize);
 int64_t handle_poll(uint64_t fds_ptr, uint64_t nfds, uint64_t timeout_ms);
 int64_t handle_ppoll(uint64_t fds_ptr, uint64_t nfds, uint64_t ts_ptr);
 int64_t handle_pselect6(uint64_t nfds, uint64_t rfds, uint64_t wfds,
@@ -161,6 +170,14 @@ int64_t handle_wait4(uint64_t pid, uint64_t status_ptr, uint64_t lopts,
 int64_t handle_clone(struct sud_uframe *uf);
 int64_t handle_tgkill(int64_t tgid, int64_t tid, int lsig);
 int64_t handle_kill(int64_t pid, int lsig);
+void tr_timers_reset_after_fork(void);
+int64_t handle_timer_create(uint64_t clockid, uint64_t sevp_ptr,
+    uint64_t timerid_ptr);
+int64_t handle_timer_settime(int32_t tid, uint64_t flags, uint64_t new_ptr,
+    uint64_t old_ptr);
+int64_t handle_timer_gettime(int32_t tid, uint64_t curr_ptr);
+int64_t handle_timer_getoverrun(int32_t tid);
+int64_t handle_timer_delete(int32_t tid);
 
 /* tr_net.c */
 void nl_reset_lock_after_fork(void);
@@ -188,6 +205,8 @@ int64_t handle_sendmsg(uint64_t fd, uint64_t msg_ptr, uint64_t lflags);
 int64_t handle_sendmmsg(uint64_t fd, uint64_t msgvec_ptr, uint64_t vlen,
     uint64_t lflags);
 int64_t handle_recvmsg(uint64_t fd, uint64_t msg_ptr, uint64_t lflags);
+int64_t handle_recvmmsg(uint64_t fd, uint64_t msgvec_ptr, uint64_t vlen,
+    uint64_t lflags, uint64_t ts_ptr);
 
 /* tr_sig.c */
 void linux_sigset_to_dfly(uint64_t lmask, struct dfly_sigset *dmask);
@@ -197,6 +216,9 @@ int64_t handle_rt_sigaction(uint64_t lsig, uint64_t act_ptr,
     uint64_t oldact_ptr, uint64_t sigsetsize);
 int64_t handle_rt_sigprocmask(uint64_t lhow, uint64_t set_ptr,
     uint64_t oldset_ptr, uint64_t sigsetsize);
+int64_t handle_rt_sigpending(uint64_t set_ptr, uint64_t sigsetsize);
+int64_t handle_rt_sigtimedwait(uint64_t uthese_ptr, uint64_t uinfo_ptr,
+    uint64_t uts_ptr, uint64_t sigsetsize);
 int64_t handle_sigaltstack(struct sud_uframe *uf, uint64_t ss_ptr,
     uint64_t oss_ptr);
 int64_t handle_rt_sigreturn(struct sud_uframe *uf, int *skip_rax_write);

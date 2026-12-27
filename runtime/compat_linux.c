@@ -37,6 +37,10 @@ extern uint32_t g_host_uid;
 extern uint32_t g_host_gid;
 extern uint64_t g_excl_lo;
 extern uint64_t g_excl_hi;
+extern uint64_t g_vdso_base;
+extern uint64_t g_vdso_size;
+extern uint64_t g_stack_lo;
+extern uint64_t g_stack_hi;
 
 /* Linux auxv types */
 #define L_AT_NULL	0
@@ -690,6 +694,8 @@ main(int argc, char **argv, char **envp)
 		return 1;
 	}
 	uint64_t sp_bytes = (uint64_t)(uintptr_t)gstack_base + GUEST_STACK_SIZE;
+	g_stack_lo = (uint64_t)(uintptr_t)gstack_base;
+	g_stack_hi = sp_bytes;
 
 	uint8_t rand16[16];
 	arc4random_buf(rand16, sizeof(rand16));
@@ -727,6 +733,8 @@ main(int argc, char **argv, char **envp)
 	uint64_t vdso_base = 0;
 	uint64_t vdso_size = 0;
 	(void)setup_vdso(&vdso_base, &vdso_size);
+	g_vdso_base = vdso_base;
+	g_vdso_size = vdso_size;
 
 	sp_bytes &= ~15ULL;
 	size_t aux_pairs = 17 + ((vdso_base != 0) ? 1 : 0);
