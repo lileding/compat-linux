@@ -36,6 +36,7 @@
 #define DFLY_SYS_setrlimit	195
 #define DFLY_SYS_mmap		197
 #define DFLY_SYS_lseek		199
+#define DFLY_SYS___sysctl	202
 #define DFLY_SYS_poll		209
 #define DFLY_SYS_clock_gettime	232
 #define DFLY_SYS_clock_getres	234

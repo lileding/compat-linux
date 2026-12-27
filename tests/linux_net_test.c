@@ -243,9 +243,92 @@ run_tests(void)
 {
 	int64_t r;
 
-	/* 1. Unsupported AF_NETLINK returns -EAFNOSUPPORT */
-	r = sc3(L_SYS_socket, AF_NETLINK, SOCK_RAW, 0);
-	CHECK(r == -EAFNOSUPPORT, "socket(AF_NETLINK) -> -EAFNOSUPPORT", r);
+	/* 1. AF_NETLINK NETLINK_ROUTE: bind, getsockname, RTM_GETLINK, RTM_GETADDR */
+	{
+		struct { uint16_t fam; uint16_t pad; uint32_t pid; uint32_t groups; } nlsa;
+		struct { uint32_t len; uint16_t type; uint16_t flags; uint32_t seq; uint32_t pid; uint8_t fam; uint8_t pad[3]; } nlreq;
+		uint8_t nlbuf[4096];
+
+		r = sc3(L_SYS_socket, AF_NETLINK, SOCK_RAW, 99);
+		CHECK(r == -93 /* -EPROTONOSUPPORT */, "socket(AF_NETLINK, proto=99) -> -EPROTONOSUPPORT", r);
+
+		int64_t nl = sc3(L_SYS_socket, AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, 0);
+		CHECK(nl >= 0, "socket(AF_NETLINK, NETLINK_ROUTE)", nl);
+
+		zero_mem(&nlsa, sizeof(nlsa));
+		nlsa.fam = AF_NETLINK;
+		r = sc3(L_SYS_bind, (uint64_t)nl, (uint64_t)(uintptr_t)&nlsa, sizeof(nlsa));
+		CHECK(r == 0, "netlink bind", r);
+
+		uint32_t nllen = sizeof(nlsa);
+		zero_mem(&nlsa, sizeof(nlsa));
+		r = sc3(L_SYS_getsockname, (uint64_t)nl, (uint64_t)(uintptr_t)&nlsa,
+		    (uint64_t)(uintptr_t)&nllen);
+		CHECK(r == 0 && nlsa.fam == AF_NETLINK && nlsa.pid != 0 && nllen == 12,
+		    "netlink getsockname", nlsa.pid);
+
+		/* RTM_GETLINK (18) */
+		zero_mem(&nlreq, sizeof(nlreq));
+		nlreq.len = 17;
+		nlreq.type = 18;
+		nlreq.flags = 0x301; /* NLM_F_REQUEST | NLM_F_DUMP */
+		nlreq.seq = 1;
+		struct { uint16_t fam; uint16_t pad; uint32_t pid; uint32_t groups; } dst;
+		zero_mem(&dst, sizeof(dst));
+		dst.fam = AF_NETLINK;
+		r = sc6(L_SYS_sendto, (uint64_t)nl, (uint64_t)(uintptr_t)&nlreq, 17, 0,
+		    (uint64_t)(uintptr_t)&dst, sizeof(dst));
+		CHECK(r == 17, "netlink sendto RTM_GETLINK", r);
+
+		int got_link = 0, got_done = 0;
+		for (int iter = 0; iter < 8 && !got_done; iter++) {
+			uint32_t flen = sizeof(dst);
+			r = sc6(L_SYS_recvfrom, (uint64_t)nl, (uint64_t)(uintptr_t)nlbuf,
+			    sizeof(nlbuf), 0, (uint64_t)(uintptr_t)&dst,
+			    (uint64_t)(uintptr_t)&flen);
+			CHECK(r > 0 && dst.fam == AF_NETLINK && dst.pid == 0, "netlink recvfrom GETLINK", r);
+			uint32_t pos = 0;
+			while (pos + 16 <= (uint32_t)r) {
+				uint32_t mlen = *(uint32_t *)(nlbuf + pos);
+				uint16_t mtype = *(uint16_t *)(nlbuf + pos + 4);
+				if (mtype == 16) got_link++;
+				if (mtype == 3) { got_done = 1; break; }
+				uint32_t step = (mlen + 3U) & ~3U;
+				if (step < 16) break;
+				pos += step;
+			}
+		}
+		CHECK(got_link > 0 && got_done, "netlink RTM_NEWLINK + DONE", got_link);
+
+		/* RTM_GETADDR (22) */
+		nlreq.type = 22;
+		nlreq.seq = 2;
+		r = sc6(L_SYS_sendto, (uint64_t)nl, (uint64_t)(uintptr_t)&nlreq, 17, 0,
+		    (uint64_t)(uintptr_t)&dst, sizeof(dst));
+		CHECK(r == 17, "netlink sendto RTM_GETADDR", r);
+
+		int got_addr = 0;
+		got_done = 0;
+		for (int iter = 0; iter < 8 && !got_done; iter++) {
+			uint32_t flen = sizeof(dst);
+			r = sc6(L_SYS_recvfrom, (uint64_t)nl, (uint64_t)(uintptr_t)nlbuf,
+			    sizeof(nlbuf), 0, (uint64_t)(uintptr_t)&dst,
+			    (uint64_t)(uintptr_t)&flen);
+			CHECK(r > 0, "netlink recvfrom GETADDR", r);
+			uint32_t pos = 0;
+			while (pos + 16 <= (uint32_t)r) {
+				uint32_t mlen = *(uint32_t *)(nlbuf + pos);
+				uint16_t mtype = *(uint16_t *)(nlbuf + pos + 4);
+				if (mtype == 20) got_addr++;
+				if (mtype == 3) { got_done = 1; break; }
+				uint32_t step = (mlen + 3U) & ~3U;
+				if (step < 16) break;
+				pos += step;
+			}
+		}
+		CHECK(got_addr > 0 && got_done, "netlink RTM_NEWADDR + DONE", got_addr);
+		sc1(L_SYS_close, (uint64_t)nl);
+	}
 
 	/* 2. Loopback IPv4 TCP server + non-blocking client + epoll + SO_ERROR */
 	int64_t srv = sc3(L_SYS_socket, AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
