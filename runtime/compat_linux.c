@@ -12,6 +12,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/sud.h>
+#include <sys/upmap.h>
 #include <unistd.h>
 
 #include "dfly_syscall.h"
@@ -56,6 +57,20 @@ extern uint64_t g_excl_hi;
 #define L_AT_SECURE	23
 #define L_AT_RANDOM	25
 #define L_AT_EXECFN	31
+#define L_AT_SYSINFO_EHDR 33
+
+#define VDSO_DATA_MAGIC	0x5644534f44415441ULL
+
+extern const uint8_t vdso_so_start[];
+extern const uint8_t vdso_so_end[];
+
+struct vdso_kpmap_data {
+	uint64_t	magic;
+	const void	*upticks;
+	const void	*ts_uptime;
+	const void	*ts_realtime;
+	const void	*fast_gtod;
+};
 
 #define GUEST_STACK_SIZE	(8 * 1024 * 1024)
 #define HOST_TRAMP_STACK_SIZE	(64 * 1024)
@@ -385,6 +400,120 @@ resolve_interp_path(const char *interp, char *out, size_t outsz)
 	return interp;
 }
 
+static int
+setup_vdso(uint64_t *out_base, uint64_t *out_size)
+{
+	*out_base = 0;
+	*out_size = 0;
+
+	size_t blob_sz = (size_t)(vdso_so_end - vdso_so_start);
+	if (blob_sz < sizeof(Elf64_Ehdr))
+		return -1;
+
+	const Elf64_Ehdr *eh = (const Elf64_Ehdr *)vdso_so_start;
+	if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 ||
+	    eh->e_ident[EI_CLASS] != ELFCLASS64 ||
+	    eh->e_phentsize != sizeof(Elf64_Phdr) ||
+	    eh->e_phnum == 0 ||
+	    eh->e_phoff + (size_t)eh->e_phnum * sizeof(Elf64_Phdr) > blob_sz)
+		return -1;
+
+	const Elf64_Phdr *ph =
+	    (const Elf64_Phdr *)(vdso_so_start + eh->e_phoff);
+	uint64_t max_end = 0;
+	for (uint16_t i = 0; i < eh->e_phnum; i++) {
+		if (ph[i].p_type != PT_LOAD)
+			continue;
+		if (ph[i].p_offset + ph[i].p_filesz > blob_sz)
+			return -1;
+		uint64_t end = ph[i].p_vaddr + ph[i].p_memsz;
+		if (end > max_end)
+			max_end = end;
+	}
+	if (max_end == 0)
+		return -1;
+	uint64_t map_sz = page_up(max_end);
+
+	uint8_t *base = mmap(NULL, (size_t)map_sz, PROT_READ | PROT_WRITE,
+	    MAP_PRIVATE | MAP_ANON, -1, 0);
+	if (base == MAP_FAILED)
+		return -1;
+
+	for (uint16_t i = 0; i < eh->e_phnum; i++) {
+		if (ph[i].p_type != PT_LOAD || ph[i].p_filesz == 0)
+			continue;
+		memcpy(base + ph[i].p_vaddr, vdso_so_start + ph[i].p_offset,
+		    (size_t)ph[i].p_filesz);
+	}
+
+	const void *k_upticks = NULL;
+	const void *k_uptime = NULL;
+	const void *k_realtime = NULL;
+	const void *k_fast_gtod = NULL;
+	int kfd = open("/dev/kpmap", O_RDONLY | O_CLOEXEC);
+	if (kfd >= 0) {
+		uint8_t *kp = mmap(NULL, KPMAP_MAPSIZE, PROT_READ,
+		    MAP_SHARED, kfd, 0);
+		close(kfd);
+		if (kp != MAP_FAILED) {
+			const ukpheader_t *head = (const ukpheader_t *)kp;
+			for (int i = 0; i < 64 && head[i].type != 0; i++) {
+				const void *ptr = kp + head[i].offset;
+				if (head[i].type == KPTYPE_UPTICKS)
+					k_upticks = ptr;
+				else if (head[i].type == KPTYPE_TS_UPTIME)
+					k_uptime = ptr;
+				else if (head[i].type == KPTYPE_TS_REALTIME)
+					k_realtime = ptr;
+				else if (head[i].type == KPTYPE_FAST_GTOD)
+					k_fast_gtod = ptr;
+			}
+		}
+	}
+
+	uint64_t data_off = 0;
+	for (uint16_t i = 0; i < eh->e_phnum; i++) {
+		if (ph[i].p_type != PT_LOAD)
+			continue;
+		uint64_t off = (ph[i].p_vaddr + 7ULL) & ~7ULL;
+		uint64_t end = ph[i].p_vaddr + ph[i].p_filesz;
+		for (; off + sizeof(struct vdso_kpmap_data) <= end; off += 8) {
+			struct vdso_kpmap_data *vd =
+			    (struct vdso_kpmap_data *)(base + off);
+			if (vd->magic == VDSO_DATA_MAGIC) {
+				vd->upticks = k_upticks;
+				vd->ts_uptime = k_uptime;
+				vd->ts_realtime = k_realtime;
+				vd->fast_gtod = k_fast_gtod;
+				data_off = off & ~4095ULL;
+				break;
+			}
+		}
+		if (data_off != 0)
+			break;
+	}
+
+	if (data_off > 0 && data_off < map_sz) {
+		if (mprotect(base, (size_t)data_off,
+		    PROT_READ | PROT_EXEC) != 0 ||
+		    mprotect(base + data_off, (size_t)(map_sz - data_off),
+		    PROT_READ) != 0) {
+			munmap(base, (size_t)map_sz);
+			return -1;
+		}
+	} else {
+		if (mprotect(base, (size_t)map_sz,
+		    PROT_READ | PROT_EXEC) != 0) {
+			munmap(base, (size_t)map_sz);
+			return -1;
+		}
+	}
+
+	*out_base = (uint64_t)(uintptr_t)base;
+	*out_size = map_sz;
+	return 0;
+}
+
 static void
 usage(const char *prog, FILE *out)
 {
@@ -595,8 +724,12 @@ main(int argc, char **argv, char **envp)
 		guest_env_ptrs[i] = push_bytes(&sp_bytes, s, strlen(s) + 1);
 	}
 
+	uint64_t vdso_base = 0;
+	uint64_t vdso_size = 0;
+	(void)setup_vdso(&vdso_base, &vdso_size);
+
 	sp_bytes &= ~15ULL;
-	size_t aux_pairs = 17;
+	size_t aux_pairs = 17 + ((vdso_base != 0) ? 1 : 0);
 	size_t total_words = 1 + (size_t)guest_argc + 1 + (size_t)envc + 1 +
 	    aux_pairs * 2;
 	if (total_words & 1)
@@ -605,6 +738,10 @@ main(int argc, char **argv, char **envp)
 	uint64_t *sp = (uint64_t *)(uintptr_t)sp_bytes;
 
 	push_u64(&sp, 0); push_u64(&sp, L_AT_NULL);
+	if (vdso_base != 0) {
+		push_u64(&sp, vdso_base);
+		push_u64(&sp, L_AT_SYSINFO_EHDR);
+	}
 	push_u64(&sp, at_execfn); push_u64(&sp, L_AT_EXECFN);
 	push_u64(&sp, at_random); push_u64(&sp, L_AT_RANDOM);
 	push_u64(&sp, 0); push_u64(&sp, L_AT_SECURE);
@@ -687,19 +824,26 @@ main(int argc, char **argv, char **envp)
 	cfg.nranges = 1;
 	cfg.ranges[0].start = 0x40000000ULL;
 	cfg.ranges[0].end = page_up((uint64_t)(uintptr_t)_end);
+	if (vdso_base != 0 && vdso_size != 0) {
+		cfg.ranges[1].start = vdso_base;
+		cfg.ranges[1].end = vdso_base + vdso_size;
+		cfg.nranges = 2;
+	}
 	g_excl_lo = cfg.ranges[0].start;
 	g_excl_hi = cfg.ranges[0].end;
 
 	if (g_trace_syscalls) {
 		fprintf(stderr,
 		    "[compat-linux] entry=0x%lx rsp=0x%lx interp=%s "
-		    "at_base=0x%lx excl=0x%lx..0x%lx\n",
+		    "at_base=0x%lx excl=0x%lx..0x%lx vdso=0x%lx..0x%lx\n",
 		    (unsigned long)entry_rip,
 		    (unsigned long)(uintptr_t)sp,
 		    interp_used,
 		    (unsigned long)at_base,
 		    (unsigned long)cfg.ranges[0].start,
-		    (unsigned long)cfg.ranges[0].end);
+		    (unsigned long)cfg.ranges[0].end,
+		    (unsigned long)vdso_base,
+		    (unsigned long)(vdso_base + vdso_size));
 	}
 
 	int64_t sret = dfly_syscall3(DFLY_SYS_ioctl, (uint64_t)sud_fd,

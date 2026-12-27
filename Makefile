@@ -38,12 +38,26 @@ $(ROOT)/build/trampoline.o: $(ROOT)/runtime/trampoline.S
 	mkdir -p $(ROOT)/build
 	$(CC) -c $(ROOT)/runtime/trampoline.S -o $@
 
-$(ROOT)/build/compat-linux: $(ROOT)/runtime/compat_linux.c $(TR_OBJS) $(ROOT)/build/trampoline.o $(TR_HDRS)
+$(ROOT)/build/vdso.so: $(ROOT)/runtime/vdso.c $(ROOT)/runtime/vdso.lds $(ROOT)/runtime/vdso.ver $(ROOT)/runtime/dfly_syscall.h
+	mkdir -p $(ROOT)/build
+	$(CC) $(FREESTAND_CFLAGS) -fPIC -fvisibility=hidden -shared -nostdlib \
+		-Wl,--hash-style=both -Wl,-soname=linux-vdso.so.1 \
+		-Wl,--version-script=$(ROOT)/runtime/vdso.ver \
+		-Wl,-T,$(ROOT)/runtime/vdso.lds \
+		-Wl,-z,max-page-size=4096 -Wl,--build-id=none \
+		$(ROOT)/runtime/vdso.c -o $@
+
+$(ROOT)/build/vdso_blob.o: $(ROOT)/runtime/vdso_blob.S $(ROOT)/build/vdso.so
+	mkdir -p $(ROOT)/build
+	$(CC) -Wa,-I$(ROOT) -c $(ROOT)/runtime/vdso_blob.S -o $@
+
+$(ROOT)/build/compat-linux: $(ROOT)/runtime/compat_linux.c $(TR_OBJS) $(ROOT)/build/trampoline.o $(ROOT)/build/vdso_blob.o $(TR_HDRS)
 	mkdir -p $(ROOT)/build
 	$(CC) $(CFLAGS) -static -Wl,-Ttext-segment=0x40000000 \
 		$(ROOT)/runtime/compat_linux.c \
 		$(TR_OBJS) \
 		$(ROOT)/build/trampoline.o \
+		$(ROOT)/build/vdso_blob.o \
 		-o $@
 
 install: runtime
@@ -96,4 +110,4 @@ vkernel-agy-glibc-test: runtime tests
 	python3 $(ROOT)/tests/run_vkernel_test.py --agy-glibc
 
 clean:
-	rm -rf $(ROOT)/build/*.o $(ROOT)/build/compat-linux $(ROOT)/build/test_sud $(ROOT)/build/linux_hello $(ROOT)/build/linux_fs_test $(ROOT)/build/linux_net_test $(ROOT)/build/linux_proc_test $(ROOT)/build/linux_sig_test $(ROOT)/build/xchg* $(ROOT)/build/vkernel.pid
+	rm -rf $(ROOT)/build/*.o $(ROOT)/build/vdso.so $(ROOT)/build/compat-linux $(ROOT)/build/test_sud $(ROOT)/build/linux_hello $(ROOT)/build/linux_fs_test $(ROOT)/build/linux_net_test $(ROOT)/build/linux_proc_test $(ROOT)/build/linux_sig_test $(ROOT)/build/xchg* $(ROOT)/build/vkernel.pid
