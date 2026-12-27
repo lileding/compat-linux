@@ -50,6 +50,13 @@ SEED_PACKAGES = [
     "file",
 ]
 
+TOOLCHAIN_PACKAGES = [
+    "binutils",
+    "gcc",
+    "libc6-dev",
+    "python3",
+]
+
 USRMERGE_DIRS = ("bin", "sbin", "lib", "lib64")
 
 
@@ -275,7 +282,16 @@ def extract_deb(deb_path, target_root):
 
 
 def main():
-    target = sys.argv[1] if len(sys.argv) > 1 else "/compat/linux"
+    args = sys.argv[1:]
+    with_toolchain = False
+    pos_args = []
+    for a in args:
+        if a == "--toolchain":
+            with_toolchain = True
+        else:
+            pos_args.append(a)
+    target = pos_args[0] if pos_args else "/compat/linux"
+    seeds = SEED_PACKAGES + (TOOLCHAIN_PACKAGES if with_toolchain else [])
     os.makedirs(CACHE_DIR, exist_ok=True)
     pkg_idx_xz = os.path.join(CACHE_DIR, f"{SUITE}-main-amd64-Packages.xz")
     if not os.path.exists(pkg_idx_xz):
@@ -289,7 +305,7 @@ def main():
         pkgs, provides = parse_packages(f.read())
     print(f"[bootstrap] parsed {len(pkgs)} packages from Debian {SUITE}")
 
-    order = resolve_deps(SEED_PACKAGES, pkgs, provides)
+    order = resolve_deps(seeds, pkgs, provides)
     print(f"[bootstrap] resolved {len(order)} packages: {' '.join(order)}")
 
     prepare_skeleton(target)
@@ -340,6 +356,24 @@ def main():
     dash_p = os.path.join(target, "usr/bin/dash")
     if not os.path.lexists(sh_p) and os.path.exists(dash_p):
         os.symlink("dash", sh_p)
+
+    cc_p = os.path.join(target, "usr/bin/cc")
+    gcc_p = os.path.join(target, "usr/bin/gcc")
+    if not os.path.lexists(cc_p) and os.path.exists(gcc_p):
+        os.symlink("gcc", cc_p)
+
+    # GCC searches <prefix>/x86_64-linux-gnu/bin/ before PATH for as/ld.
+    as_gnu = os.path.join(target, "usr/bin/x86_64-linux-gnu-as")
+    ld_gnu = os.path.join(target, "usr/bin/x86_64-linux-gnu-ld")
+    if os.path.exists(as_gnu) or os.path.exists(ld_gnu):
+        tu_bin = os.path.join(target, "usr/x86_64-linux-gnu/bin")
+        os.makedirs(tu_bin, exist_ok=True)
+        for tool in ("as", "ld", "ld.bfd", "ar", "nm", "objcopy", "objdump",
+                     "ranlib", "strip"):
+            src_tool = os.path.join(target, "usr/bin", f"x86_64-linux-gnu-{tool}")
+            dst_tool = os.path.join(tu_bin, tool)
+            if os.path.exists(src_tool) and not os.path.lexists(dst_tool):
+                os.symlink(f"../../bin/x86_64-linux-gnu-{tool}", dst_tool)
 
     # Second pass: verify zero absolute symlinks remain
     fixed_links = 0

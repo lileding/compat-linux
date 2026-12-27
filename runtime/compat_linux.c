@@ -455,7 +455,15 @@ main(int argc, char **argv, char **envp)
 		snprintf(g_loader_path, sizeof(g_loader_path), "%s", argv[0]);
 
 	const char *elf_path = argv[argi];
-	snprintf(g_guest_exe_path, sizeof(g_guest_exe_path), "%s", elf_path);
+	char resolved_exe[PATH_MAX];
+	if (realpath(elf_path, resolved_exe) != NULL &&
+	    strlen(resolved_exe) < sizeof(g_guest_exe_path)) {
+		snprintf(g_guest_exe_path, sizeof(g_guest_exe_path), "%s",
+		    resolved_exe);
+	} else {
+		snprintf(g_guest_exe_path, sizeof(g_guest_exe_path), "%s",
+		    elf_path);
+	}
 
 	struct loaded_elf main_elf;
 	if (load_elf_file(elf_path, 0x04000000ULL, GUEST_BRK_ARENA_SIZE, &main_elf) != 0)

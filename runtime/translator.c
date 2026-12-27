@@ -32,11 +32,14 @@ extern void sud_resume_uframe(struct sud_uframe *uf)
 #define L_SYS_pipe		22
 #define L_SYS_select		23
 #define L_SYS_sched_yield	24
+#define L_SYS_mremap		25
+#define L_SYS_msync		26
 #define L_SYS_madvise		28
 #define L_SYS_dup		32
 #define L_SYS_dup2		33
 #define L_SYS_nanosleep		35
 #define L_SYS_getpid		39
+#define L_SYS_sendfile		40
 #define L_SYS_socket		41
 #define L_SYS_connect		42
 #define L_SYS_accept		43
@@ -105,6 +108,7 @@ extern void sud_resume_uframe(struct sud_uframe *uf)
 #define L_SYS_sched_getscheduler 145
 #define L_SYS_prctl		157
 #define L_SYS_arch_prctl	158
+#define L_SYS_setrlimit		160
 #define L_SYS_gettid		186
 #define L_SYS_tkill		200
 #define L_SYS_time		201
@@ -160,11 +164,24 @@ extern void sud_resume_uframe(struct sud_uframe *uf)
 #define L_SYS_getcpu		309
 #define L_SYS_renameat2		316
 #define L_SYS_execveat		322
+#define L_SYS_copy_file_range	326
 #define L_SYS_getrandom		318
 #define L_SYS_statx		332
 #define L_SYS_rseq		334
+#define L_SYS_close_range	436
 #define L_SYS_openat2		437
 #define L_SYS_faccessat2	439
+
+#define L_MS_ASYNC		1
+#define L_MS_INVALIDATE		2
+#define L_MS_SYNC		4
+
+#define L_MREMAP_MAYMOVE	1
+#define L_MREMAP_FIXED		2
+#define L_MREMAP_DONTUNMAP	4
+
+#define L_CLOSE_RANGE_UNSHARE	2
+#define L_CLOSE_RANGE_CLOEXEC	4
 
 /* Linux arch_prctl subcodes */
 #define L_ARCH_SET_GS		0x1001
@@ -1319,6 +1336,13 @@ is_host_only_etc(const char *p)
 }
 
 static int
+is_strict_linux_sysroot_path(const char *p)
+{
+	return path_in_tree(p, "/usr/include") ||
+	       path_in_tree(p, "/usr/lib/gcc");
+}
+
+static int
 is_linux_sysroot_path(const char *p)
 {
 	if (p == NULL || p[0] != '/')
@@ -1332,6 +1356,8 @@ is_linux_sysroot_path(const char *p)
 	       path_in_tree(p, "/lib64") ||
 	       path_in_tree(p, "/usr/lib") ||
 	       path_in_tree(p, "/usr/lib64") ||
+	       path_in_tree(p, "/usr/include") ||
+	       path_in_tree(p, "/usr/libexec") ||
 	       path_in_tree(p, "/etc") ||
 	       path_in_tree(p, "/usr/share") ||
 	       path_in_tree(p, "/var/lib/dpkg") ||
@@ -1351,6 +1377,8 @@ resolve_linux_path(const char *path, char *buf, size_t bufsz, int nofollow)
 		return path;
 	k_memcpy(buf, g_linux_root, rlen);
 	k_memcpy(buf + rlen, path, plen + 1);
+	if (is_strict_linux_sysroot_path(path))
+		return buf;
 	struct dfly_stat st;
 	uint64_t df = nofollow ? DFLY_AT_SYMLINK_NOFOLLOW : 0;
 	int64_t r = dfly_syscall4(DFLY_SYS_fstatat, DFLY_AT_FDCWD,
@@ -1427,9 +1455,13 @@ handle_statfs(uint64_t path_ptr, uint64_t buf_ptr)
 {
 	if (path_ptr == 0 || buf_ptr == 0)
 		return -L_EFAULT;
+	const char *path = (const char *)(uintptr_t)path_ptr;
+	char rbuf[512];
+	if (path[0] == '/')
+		path = resolve_linux_path(path, rbuf, sizeof(rbuf), 0);
 	struct dfly_statfs ds;
-	int64_t r = dfly_syscall2(DFLY_SYS_statfs, path_ptr,
-	    (uint64_t)(uintptr_t)&ds);
+	int64_t r = dfly_syscall2(DFLY_SYS_statfs,
+	    (uint64_t)(uintptr_t)path, (uint64_t)(uintptr_t)&ds);
 	if (r < 0)
 		return bsd_neg_to_linux(r);
 	dfly_statfs_to_linux(&ds, (struct linux_statfs *)(uintptr_t)buf_ptr);
@@ -2903,6 +2935,54 @@ append_loader_argv(const char **dst, int max)
 	return idx;
 }
 
+static int64_t
+exec_with_loader(const char *arg1, const char *arg2, const char *arg3,
+    uint64_t orig_argv_ptr, uint64_t envp_ptr)
+{
+	const char *const *orig = (const char *const *)(uintptr_t)orig_argv_ptr;
+	size_t orig_extra = 0;
+	if (orig != NULL && orig[0] != NULL) {
+		while (orig[1 + orig_extra] != NULL)
+			orig_extra++;
+	}
+
+	/* loader + optional "-r root" + optional "-t" + "--" + up to 3 prefix args + orig[1..] + NULL */
+	size_t need = 5 + 3 + orig_extra + 1;
+	const char *stack_argv[256];
+	const char **new_argv = stack_argv;
+	size_t map_sz = 0;
+
+	if (need > 256) {
+		map_sz = ((need * sizeof(const char *)) + 4095ULL) & ~4095ULL;
+		int64_t mr = dfly_syscall7(DFLY_SYS_mmap, 0, map_sz,
+		    0x3 /* RW */, DFLY_MAP_PRIVATE | DFLY_MAP_ANON,
+		    (uint64_t)-1, 0, 0);
+		if (mr < 0)
+			return bsd_neg_to_linux(mr);
+		new_argv = (const char **)(uintptr_t)mr;
+	}
+
+	int max = (map_sz > 0) ? (int)(map_sz / sizeof(const char *)) - 1 : 255;
+	int idx = append_loader_argv(new_argv, max);
+	if (arg1 != NULL && idx < max)
+		new_argv[idx++] = arg1;
+	if (arg2 != NULL && idx < max)
+		new_argv[idx++] = arg2;
+	if (arg3 != NULL && idx < max)
+		new_argv[idx++] = arg3;
+	for (size_t i = 0; i < orig_extra && idx < max; i++)
+		new_argv[idx++] = orig[1 + i];
+	new_argv[idx] = NULL;
+
+	int64_t r = bsd_neg_to_linux(dfly_syscall3(DFLY_SYS_execve,
+	    (uint64_t)(uintptr_t)g_loader_path,
+	    (uint64_t)(uintptr_t)new_argv, envp_ptr));
+	if (map_sz > 0)
+		dfly_syscall2(DFLY_SYS_munmap, (uint64_t)(uintptr_t)new_argv,
+		    map_sz);
+	return r;
+}
+
 static int
 try_exec_linux_root_script(const char *path, uint64_t argv_ptr,
     uint64_t envp_ptr, int64_t *out_ret)
@@ -2960,23 +3040,8 @@ try_exec_linux_root_script(const char *path, uint64_t argv_ptr,
 	    (uint64_t)(uintptr_t)cand, (uint64_t)(uintptr_t)&st, 0) != 0)
 		return 0;
 
-	const char *new_argv[256];
-	const char *const *orig = (const char *const *)(uintptr_t)argv_ptr;
-	int idx = append_loader_argv(new_argv, 255);
-	if (idx < 255)
-		new_argv[idx++] = cand;
-	if (iarg[0] != 0 && idx < 255)
-		new_argv[idx++] = iarg;
-	if (idx < 255)
-		new_argv[idx++] = path;
-	if (orig != NULL && orig[0] != NULL) {
-		for (int i = 1; orig[i] != NULL && idx < 255; i++)
-			new_argv[idx++] = orig[i];
-	}
-	new_argv[idx] = NULL;
-	*out_ret = bsd_neg_to_linux(dfly_syscall3(DFLY_SYS_execve,
-	    (uint64_t)(uintptr_t)g_loader_path,
-	    (uint64_t)(uintptr_t)new_argv, envp_ptr));
+	*out_ret = exec_with_loader(cand, (iarg[0] != 0) ? iarg : NULL, path,
+	    argv_ptr, envp_ptr);
 	return 1;
 }
 
@@ -3062,21 +3127,8 @@ handle_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr)
 	if (path[0] == '/')
 		path = resolve_linux_path(path, rbuf, sizeof(rbuf), 0);
 
-	if (is_linux_elf_binary(path) && g_loader_path[0] != 0) {
-		const char *new_argv[256];
-		const char *const *orig = (const char *const *)(uintptr_t)argv_ptr;
-		int idx = append_loader_argv(new_argv, 255);
-		if (idx < 255)
-			new_argv[idx++] = path;
-		if (orig != NULL && orig[0] != NULL) {
-			for (int i = 1; orig[i] != NULL && idx < 255; i++)
-				new_argv[idx++] = orig[i];
-		}
-		new_argv[idx] = NULL;
-		return bsd_neg_to_linux(dfly_syscall3(DFLY_SYS_execve,
-		    (uint64_t)(uintptr_t)g_loader_path,
-		    (uint64_t)(uintptr_t)new_argv, envp_ptr));
-	}
+	if (is_linux_elf_binary(path) && g_loader_path[0] != 0)
+		return exec_with_loader(path, NULL, NULL, argv_ptr, envp_ptr);
 
 	int64_t sret = 0;
 	if (try_exec_linux_root_script(path, argv_ptr, envp_ptr, &sret))
@@ -5763,6 +5815,106 @@ handle_pselect6(uint64_t nfds, uint64_t rfds, uint64_t wfds, uint64_t efds,
 	    nfds, rfds, wfds, efds, ts_ptr, dmask_ptr));
 }
 
+static int64_t
+handle_copy_file_range(int64_t fd_in, uint64_t off_in_ptr, int64_t fd_out,
+    uint64_t off_out_ptr, uint64_t len, uint64_t flags)
+{
+	if (flags != 0)
+		return -L_EINVAL;
+	if (len == 0)
+		return 0;
+
+	int64_t *off_in = (int64_t *)(uintptr_t)off_in_ptr;
+	int64_t *off_out = (int64_t *)(uintptr_t)off_out_ptr;
+	if ((off_in != NULL && *off_in < 0) ||
+	    (off_out != NULL && *off_out < 0))
+		return -L_EINVAL;
+
+	uint8_t buf[4096];
+	uint64_t total = 0;
+	while (total < len) {
+		size_t chunk = (len - total > sizeof(buf)) ?
+		    sizeof(buf) : (size_t)(len - total);
+		int64_t nr;
+		if (off_in != NULL) {
+			nr = dfly_syscall5(DFLY_SYS_extpread, (uint64_t)fd_in,
+			    (uint64_t)(uintptr_t)buf, chunk, 0,
+			    (uint64_t)*off_in);
+		} else {
+			nr = dfly_syscall3(DFLY_SYS_read, (uint64_t)fd_in,
+			    (uint64_t)(uintptr_t)buf, chunk);
+		}
+		if (nr < 0)
+			return (total > 0) ? (int64_t)total : bsd_neg_to_linux(nr);
+		if (nr == 0)
+			break;
+
+		int64_t written = 0;
+		while (written < nr) {
+			int64_t nw;
+			if (off_out != NULL) {
+				nw = dfly_syscall5(DFLY_SYS_extpwrite,
+				    (uint64_t)fd_out,
+				    (uint64_t)(uintptr_t)(buf + written),
+				    (uint64_t)(nr - written), 0,
+				    (uint64_t)(*off_out + written));
+			} else {
+				nw = dfly_syscall3(DFLY_SYS_write,
+				    (uint64_t)fd_out,
+				    (uint64_t)(uintptr_t)(buf + written),
+				    (uint64_t)(nr - written));
+			}
+			if (nw <= 0) {
+				if (off_in != NULL)
+					*off_in += written;
+				if (off_out != NULL)
+					*off_out += written;
+				total += (uint64_t)written;
+				if (total > 0)
+					return (int64_t)total;
+				return (nw < 0) ? bsd_neg_to_linux(nw) : 0;
+			}
+			written += nw;
+		}
+		if (off_in != NULL)
+			*off_in += written;
+		if (off_out != NULL)
+			*off_out += written;
+		total += (uint64_t)written;
+	}
+	return (int64_t)total;
+}
+
+static int64_t
+handle_close_range(uint32_t first, uint32_t last, uint32_t flags)
+{
+	if (first > last)
+		return -L_EINVAL;
+	if (flags & ~(L_CLOSE_RANGE_UNSHARE | L_CLOSE_RANGE_CLOEXEC))
+		return -L_EINVAL;
+	if (flags & L_CLOSE_RANGE_UNSHARE)
+		return -L_ENOSYS;
+	if (flags == 0 && last >= 0x7fffffffU)
+		return bsd_neg_to_linux(dfly_syscall1(DFLY_SYS_closefrom,
+		    (uint64_t)first));
+	if (last - first > 4096U)
+		return -L_ENOSYS;
+	if (flags == 0) {
+		for (uint32_t fd = first; ; fd++) {
+			dfly_syscall1(DFLY_SYS_close, (uint64_t)fd);
+			if (fd == last)
+				break;
+		}
+		return 0;
+	}
+	for (uint32_t fd = first; ; fd++) {
+		dfly_syscall3(DFLY_SYS_fcntl, (uint64_t)fd, DFLY_F_SETFD, 1);
+		if (fd == last)
+			break;
+	}
+	return 0;
+}
+
 void
 sud_handle_syscall(struct sud_uframe *uf)
 {
@@ -5889,6 +6041,50 @@ sud_handle_syscall(struct sud_uframe *uf)
 	case L_SYS_sched_yield:
 		ret = bsd_neg_to_linux(dfly_syscall0(DFLY_SYS_sched_yield));
 		break;
+	case L_SYS_mremap: {
+		uint64_t old_addr = uf->rdi;
+		uint64_t old_size = uf->rsi;
+		uint64_t new_size = uf->rdx;
+		uint64_t flags = uf->r10;
+		if ((old_addr & 4095ULL) != 0 || new_size == 0 ||
+		    (flags & ~(L_MREMAP_MAYMOVE | L_MREMAP_FIXED |
+		    L_MREMAP_DONTUNMAP)) != 0) {
+			ret = -L_EINVAL;
+			break;
+		}
+		if (!(flags & L_MREMAP_FIXED) && new_size <= old_size) {
+			uint64_t old_pg = (old_size + 4095ULL) & ~4095ULL;
+			uint64_t new_pg = (new_size + 4095ULL) & ~4095ULL;
+			if (old_pg > new_pg) {
+				dfly_syscall2(DFLY_SYS_munmap,
+				    old_addr + new_pg, old_pg - new_pg);
+			}
+			ret = (int64_t)old_addr;
+			break;
+		}
+		/* Let glibc realloc fall back cleanly to mmap+memcpy+munmap. */
+		ret = -L_ENOSYS;
+		break;
+	}
+	case L_SYS_msync: {
+		uint64_t lflags = uf->rdx;
+		uint64_t dflags = DFLY_MS_SYNC;
+		if ((lflags & L_MS_ASYNC) && (lflags & L_MS_SYNC)) {
+			ret = -L_EINVAL;
+			break;
+		}
+		if (lflags & ~(L_MS_ASYNC | L_MS_INVALIDATE | L_MS_SYNC)) {
+			ret = -L_EINVAL;
+			break;
+		}
+		if (lflags & L_MS_ASYNC)
+			dflags |= DFLY_MS_ASYNC;
+		if (lflags & L_MS_INVALIDATE)
+			dflags |= DFLY_MS_INVALIDATE;
+		ret = bsd_neg_to_linux(dfly_syscall3(DFLY_SYS_msync,
+		    uf->rdi, uf->rsi, dflags));
+		break;
+	}
 	case L_SYS_madvise: {
 		int32_t adv = (int32_t)uf->rdx;
 		switch (adv) {
@@ -5925,6 +6121,14 @@ sud_handle_syscall(struct sud_uframe *uf)
 	case L_SYS_getpid:
 		ret = dfly_syscall0(DFLY_SYS_getpid);
 		break;
+	case L_SYS_sendfile: {
+		uint64_t count = uf->r10;
+		if (count > 0x7ffff000ULL)
+			count = 0x7ffff000ULL;
+		ret = handle_copy_file_range((int64_t)uf->rsi, uf->rdx,
+		    (int64_t)uf->rdi, 0, count, 0);
+		break;
+	}
 	case L_SYS_socket:
 		ret = handle_socket(uf->rdi, uf->rsi, uf->rdx);
 		break;
@@ -6055,9 +6259,15 @@ sud_handle_syscall(struct sud_uframe *uf)
 		}
 		break;
 	}
-	case L_SYS_chdir:
-		ret = bsd_neg_to_linux(dfly_syscall1(DFLY_SYS_chdir, uf->rdi));
+	case L_SYS_chdir: {
+		const char *cp = (const char *)(uintptr_t)uf->rdi;
+		char rbuf[512];
+		if (cp != NULL && cp[0] == '/')
+			cp = resolve_linux_path(cp, rbuf, sizeof(rbuf), 0);
+		ret = bsd_neg_to_linux(dfly_syscall1(DFLY_SYS_chdir,
+		    (uint64_t)(uintptr_t)cp));
 		break;
+	}
 	case L_SYS_fchdir:
 		ret = bsd_neg_to_linux(dfly_syscall1(DFLY_SYS_fchdir, uf->rdi));
 		break;
@@ -6179,6 +6389,12 @@ sud_handle_syscall(struct sud_uframe *uf)
 		break;
 	case L_SYS_arch_prctl:
 		ret = handle_arch_prctl(uf->rdi, uf->rsi);
+		break;
+	case L_SYS_setrlimit:
+		if (uf->rsi == 0)
+			ret = -L_EFAULT;
+		else
+			ret = handle_prlimit64(0, uf->rdi, uf->rsi, 0);
 		break;
 	case L_SYS_gettid:
 		ret = dfly_syscall0(DFLY_SYS_lwp_gettid);
@@ -6486,6 +6702,14 @@ sud_handle_syscall(struct sud_uframe *uf)
 			ret = bsd_neg_to_linux(dfly_syscall4(DFLY_SYS_renameat,
 			    trans_dirfd((int64_t)uf->rdi), uf->rsi,
 			    trans_dirfd((int64_t)uf->rdx), uf->r10));
+		break;
+	case L_SYS_copy_file_range:
+		ret = handle_copy_file_range((int64_t)uf->rdi, uf->rsi,
+		    (int64_t)uf->rdx, uf->r10, uf->r8, uf->r9);
+		break;
+	case L_SYS_close_range:
+		ret = handle_close_range((uint32_t)uf->rdi,
+		    (uint32_t)uf->rsi, (uint32_t)uf->rdx);
 		break;
 	case L_SYS_statx:
 		ret = -L_ENOSYS;

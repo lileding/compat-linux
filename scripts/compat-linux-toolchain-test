@@ -1,0 +1,243 @@
+#!/bin/sh
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPO_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+CL="${COMPAT_LINUX_BIN:-$REPO_DIR/build/compat-linux}"
+ROOT="${1:-$REPO_DIR/build/toolchain-root}"
+CLEAN_PATH="/usr/local/bin:/usr/bin:/bin"
+
+if [ ! -x "$CL" ]; then
+	echo "error: compat-linux binary not found: $CL" >&2
+	exit 1
+fi
+if [ ! -d "$ROOT" ]; then
+	echo "error: toolchain root not found: $ROOT" >&2
+	exit 1
+fi
+
+TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/compat-linux-tc.XXXXXX")
+ERR_LOG="$TMPDIR/stderr.log"
+trap 'rm -rf "$TMPDIR"' EXIT INT TERM
+: > "$ERR_LOG"
+
+run_cl() {
+	step_err="$TMPDIR/step.err"
+	if ! env -i PATH="$CLEAN_PATH" HOME="${HOME:-/}" "$CL" -r "$ROOT" "$@" 2>"$step_err"; then
+		echo "FAIL: $*" >&2
+		cat "$step_err" >&2
+		exit 1
+	fi
+	cat "$step_err" >> "$ERR_LOG"
+	if grep -q "UNIMPLEMENTED" "$step_err"; then
+		echo "FAIL: UNIMPLEMENTED syscall during: $*" >&2
+		cat "$step_err" >&2
+		exit 1
+	fi
+}
+
+echo "=== Stage A: binutils ==="
+cat > "$TMPDIR/test.s" <<'EOF'
+.section .rodata
+msg:
+	.ascii "hello from binutils\n"
+	len = . - msg
+.section .text
+.globl _start
+_start:
+	mov $1, %rax
+	mov $1, %rdi
+	lea msg(%rip), %rsi
+	mov $len, %rdx
+	syscall
+	mov $231, %rax
+	xor %rdi, %rdi
+	syscall
+EOF
+run_cl "$ROOT/usr/bin/as" --version >/dev/null
+run_cl "$ROOT/usr/bin/as" "$TMPDIR/test.s" -o "$TMPDIR/test.o"
+run_cl "$ROOT/usr/bin/ld" "$TMPDIR/test.o" -o "$TMPDIR/test_asm"
+out=$(run_cl "$TMPDIR/test_asm")
+[ "$out" = "hello from binutils" ]
+run_cl "$ROOT/usr/bin/ar" rcs "$TMPDIR/libtest.a" "$TMPDIR/test.o"
+run_cl "$ROOT/usr/bin/ranlib" "$TMPDIR/libtest.a"
+run_cl "$ROOT/usr/bin/nm" "$TMPDIR/test.o" | grep -q " _start$"
+run_cl "$ROOT/usr/bin/readelf" -h "$TMPDIR/test_asm" | grep -q "ELF64"
+run_cl "$ROOT/usr/bin/objdump" -d "$TMPDIR/test_asm" | grep -q "<_start>:"
+run_cl "$ROOT/usr/bin/objcopy" "$TMPDIR/test_asm" "$TMPDIR/test_copy"
+run_cl "$ROOT/usr/bin/strip" "$TMPDIR/test_copy"
+out=$(run_cl "$TMPDIR/test_copy")
+[ "$out" = "hello from binutils" ]
+echo "Stage A PASS"
+
+echo "=== Stage B: gcc ==="
+run_cl "$ROOT/usr/bin/gcc" --version >/dev/null
+run_cl "$ROOT/usr/bin/cc" --version >/dev/null
+
+cat > "$TMPDIR/hello.c" <<'EOF'
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+int main(void) {
+	char *p = malloc(64);
+	strcpy(p, "hello from gcc");
+	puts(p);
+	free(p);
+	return 0;
+}
+EOF
+env -i PATH="$CLEAN_PATH" HOME="${HOME:-/}" "$CL" -r "$ROOT" \
+	"$ROOT/usr/bin/gcc" -v "$TMPDIR/hello.c" -o "$TMPDIR/hello" \
+	>"$TMPDIR/gccv.out" 2>"$TMPDIR/gccv.err"
+cat "$TMPDIR/gccv.err" >> "$ERR_LOG"
+grep -q "GNU assembler version 2.40 (x86_64-linux-gnu)" "$TMPDIR/gccv.err"
+if grep -q "dragonfly" "$TMPDIR/gccv.err"; then
+	echo "FAIL: gcc invoked host DragonFly binutils" >&2
+	cat "$TMPDIR/gccv.err" >&2
+	exit 1
+fi
+if grep -q "UNIMPLEMENTED" "$TMPDIR/gccv.err"; then
+	echo "FAIL: UNIMPLEMENTED syscall during gcc -v" >&2
+	cat "$TMPDIR/gccv.err" >&2
+	exit 1
+fi
+out=$(run_cl "$TMPDIR/hello")
+[ "$out" = "hello from gcc" ]
+
+# Multi-file + static archive + -lm + -lpthread + -O2 -Wall -Wextra
+cat > "$TMPDIR/foo.c" <<'EOF'
+#include <math.h>
+double compute_val(double x) {
+	return sqrt(x) + 1.0;
+}
+EOF
+cat > "$TMPDIR/main.c" <<'EOF'
+#include <pthread.h>
+#include <stdio.h>
+extern double compute_val(double x);
+static int g_sum = 0;
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static void *worker(void *arg) {
+	int n = *(int *)arg;
+	for (int i = 0; i < n; i++) {
+		pthread_mutex_lock(&g_mu);
+		g_sum++;
+		pthread_mutex_unlock(&g_mu);
+	}
+	return NULL;
+}
+int main(void) {
+	pthread_t t[2];
+	int n = 500;
+	pthread_create(&t[0], NULL, worker, &n);
+	pthread_create(&t[1], NULL, worker, &n);
+	pthread_join(t[0], NULL);
+	pthread_join(t[1], NULL);
+	printf("%.0f %d\n", compute_val(16.0), g_sum);
+	return 0;
+}
+EOF
+run_cl "$ROOT/usr/bin/gcc" -O2 -Wall -Wextra -c "$TMPDIR/foo.c" -o "$TMPDIR/foo.o"
+run_cl "$ROOT/usr/bin/ar" rcs "$TMPDIR/libfoo.a" "$TMPDIR/foo.o"
+run_cl "$ROOT/usr/bin/gcc" -O2 -Wall -Wextra "$TMPDIR/main.c" "$TMPDIR/libfoo.a" -lm -lpthread -o "$TMPDIR/app"
+out=$(run_cl "$TMPDIR/app")
+[ "$out" = "5 1000" ]
+
+# Shared library (-shared -fPIC)
+cat > "$TMPDIR/bar.c" <<'EOF'
+int bar_mul(int a, int b) {
+	return a * b;
+}
+EOF
+cat > "$TMPDIR/dyn.c" <<'EOF'
+#include <stdio.h>
+extern int bar_mul(int a, int b);
+int main(void) {
+	printf("%d\n", bar_mul(6, 7));
+	return 0;
+}
+EOF
+run_cl "$ROOT/usr/bin/gcc" -O2 -shared -fPIC "$TMPDIR/bar.c" -o "$TMPDIR/libbar.so"
+run_cl "$ROOT/usr/bin/gcc" -O2 "$TMPDIR/dyn.c" -L"$TMPDIR" -lbar -Wl,-rpath,"$TMPDIR" -o "$TMPDIR/dynapp"
+out=$(run_cl "$TMPDIR/dynapp")
+[ "$out" = "42" ]
+
+# Verify DragonFly /usr/include/sys/event.h does NOT leak into Linux gcc
+cat > "$TMPDIR/bsd_hdr.c" <<'EOF'
+#include <sys/event.h>
+int main(void) { return 0; }
+EOF
+if env -i PATH="$CLEAN_PATH" HOME="${HOME:-/}" "$CL" -r "$ROOT" \
+	"$ROOT/usr/bin/gcc" -c "$TMPDIR/bsd_hdr.c" -o "$TMPDIR/bsd_hdr.o" \
+	>"$TMPDIR/hdr.out" 2>"$TMPDIR/hdr.err"; then
+	echo "FAIL: host /usr/include/sys/event.h leaked into Linux gcc" >&2
+	exit 1
+fi
+grep -q "sys/event.h: No such file or directory" "$TMPDIR/hdr.err"
+cat "$TMPDIR/hdr.err" >> "$ERR_LOG"
+echo "Stage B PASS"
+
+echo "=== Stage C: python3 ==="
+run_cl "$ROOT/usr/bin/python3" --version >/dev/null
+run_cl "$ROOT/usr/bin/python3" - "$ROOT/usr/bin/gcc" <<'EOF'
+import sys, os, pathlib, json, re, hashlib, zlib, math, datetime
+import tempfile, shutil, glob, threading, subprocess, socket, ssl, urllib.request
+import ctypes
+
+assert sys.prefix.endswith("/usr"), sys.prefix
+assert "python3" in sys.executable, sys.executable
+
+# Core stdlib sanity
+assert json.loads(json.dumps({"k": [1, 2, 3]}))["k"][2] == 3
+assert re.match(r"^py(\d+)$", "py311").group(1) == "311"
+assert len(hashlib.sha256(b"compat-linux").hexdigest()) == 64
+assert zlib.decompress(zlib.compress(b"hello" * 100)) == b"hello" * 100
+assert int(math.sqrt(144)) == 12
+assert datetime.date(2026, 12, 27).year == 2026
+
+with tempfile.TemporaryDirectory() as d:
+    a = os.path.join(d, "a")
+    b = os.path.join(d, "b")
+    data = b"0123456789abcdef" * 4096
+    pathlib.Path(a).write_bytes(data)
+    shutil.copyfile(a, b)
+    assert pathlib.Path(b).read_bytes() == data
+    assert len(glob.glob(os.path.join(d, "*"))) == 2
+
+cnt = 0
+lock = threading.Lock()
+def worker():
+    global cnt
+    for _ in range(1000):
+        with lock:
+            cnt += 1
+threads = [threading.Thread(target=worker) for _ in range(4)]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
+assert cnt == 4000
+
+r1 = subprocess.run(["/bin/echo", "SUB_NATIVE"], capture_output=True, text=True, check=True)
+assert r1.stdout.strip() == "SUB_NATIVE"
+r2 = subprocess.run([sys.argv[1], "--version"], capture_output=True, text=True, check=True)
+assert "gcc" in r2.stdout.splitlines()[0]
+
+gai = socket.getaddrinfo("example.com", 443)
+assert len(gai) > 0
+with urllib.request.urlopen("https://example.com", timeout=15) as resp:
+    assert resp.status == 200
+    assert len(resp.read()) > 0
+
+libc = ctypes.CDLL("libc.so.6")
+assert libc.getpid() == os.getpid()
+print("python3 checks ok")
+EOF
+echo "Stage C PASS"
+
+if grep -q "UNIMPLEMENTED" "$ERR_LOG"; then
+	echo "FAIL: UNIMPLEMENTED syscall detected:" >&2
+	grep "UNIMPLEMENTED" "$ERR_LOG" >&2
+	exit 1
+fi
+echo "TOOLCHAIN_TEST_PASS"

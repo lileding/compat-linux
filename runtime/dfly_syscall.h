@@ -120,12 +120,18 @@
 #define DFLY_SYS_getgroups	79
 #define DFLY_SYS_setpgid	82
 #define DFLY_SYS_getrusage	117
+#define DFLY_SYS_msync		65
+#define DFLY_SYS_setpriority	96
+#define DFLY_SYS_getpriority	100
 #define DFLY_SYS_setsid		147
 #define DFLY_SYS_getpgid	207
 #define DFLY_SYS_sigaltstack	53
 #define DFLY_SYS_sigprocmask	340
+#define DFLY_SYS_sigsuspend	341
 #define DFLY_SYS_sigaction	342
+#define DFLY_SYS_sigpending	343
 #define DFLY_SYS_sigreturn	344
+#define DFLY_SYS_closefrom	474
 
 /* DragonFly mman constants */
 #define DFLY_MAP_SHARED		0x0001
@@ -133,6 +139,10 @@
 #define DFLY_MAP_FIXED		0x0010
 #define DFLY_MAP_STACK		0x0400
 #define DFLY_MAP_ANON		0x1000
+
+#define DFLY_MS_SYNC		0x0000
+#define DFLY_MS_ASYNC		0x0001
+#define DFLY_MS_INVALIDATE	0x0002
 
 /* DragonFly clock IDs */
 #define DFLY_CLOCK_REALTIME		0
