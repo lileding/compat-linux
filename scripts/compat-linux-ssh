@@ -8,9 +8,6 @@ if [ ! -e /compat/linux/lib64/ld-linux-x86-64.so.2 ]; then
     echo "compat-linux-ssh: /compat/linux glibc runtime missing" >&2
     exit 1
 fi
-export COMPAT_LINUX_ROOT=/compat/linux
-export GODEBUG=netdns=go
-export SSL_CERT_FILE=/etc/ssl/cert.pem
 export PATH=/compat/linux/usr/bin:/compat/linux/bin:/usr/local/bin:/usr/bin:/bin
 case "${SSH_ORIGINAL_COMMAND:-}" in
     "sh -s"|"/bin/sh -s"|"sh -s "*|"/bin/sh -s "*)

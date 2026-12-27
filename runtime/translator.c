@@ -30,6 +30,7 @@ extern void sud_resume_uframe(struct sud_uframe *uf)
 #define L_SYS_writev		20
 #define L_SYS_access		21
 #define L_SYS_pipe		22
+#define L_SYS_select		23
 #define L_SYS_sched_yield	24
 #define L_SYS_madvise		28
 #define L_SYS_dup		32
@@ -133,6 +134,7 @@ extern void sud_resume_uframe(struct sud_uframe *uf)
 #define L_SYS_readlinkat	267
 #define L_SYS_fchmodat		268
 #define L_SYS_faccessat		269
+#define L_SYS_pselect6		270
 #define L_SYS_ppoll		271
 #define L_SYS_inotify_init	253
 #define L_SYS_inotify_add_watch	254
@@ -154,6 +156,7 @@ extern void sud_resume_uframe(struct sud_uframe *uf)
 #define L_SYS_pipe2		293
 #define L_SYS_inotify_init1	294
 #define L_SYS_prlimit64		302
+#define L_SYS_sendmmsg		307
 #define L_SYS_getcpu		309
 #define L_SYS_renameat2		316
 #define L_SYS_execveat		322
@@ -329,8 +332,10 @@ struct dfly_fiodname_args {
 #define L_TCP_KEEPCNT		6
 #define L_IP_TOS		1
 #define L_IP_TTL		2
+#define L_IP_RECVERR		11
 #define L_IP_MULTICAST_TTL	33
 #define L_IP_MULTICAST_LOOP	34
+#define L_IPV6_RECVERR		25
 #define L_IPV6_V6ONLY		26
 #define L_MSG_OOB		0x1
 #define L_MSG_PEEK		0x2
@@ -561,6 +566,13 @@ struct linux_msghdr {
 	int32_t		pad1;
 };
 _Static_assert(sizeof(struct linux_msghdr) == 56, "linux_msghdr size");
+
+struct linux_mmsghdr {
+	struct linux_msghdr	msg_hdr;
+	uint32_t		msg_len;
+	uint32_t		pad0;
+};
+_Static_assert(sizeof(struct linux_mmsghdr) == 64, "linux_mmsghdr size");
 
 struct linux_cmsghdr {
 	uint64_t	cmsg_len;
@@ -1290,22 +1302,41 @@ k_starts_with(const char *s, const char *pfx)
 }
 
 static int
+path_in_tree(const char *p, const char *dir)
+{
+	size_t dlen = k_strlen(dir);
+	return k_starts_with(p, dir) && (p[dlen] == 0 || p[dlen] == '/');
+}
+
+static int
+is_host_only_etc(const char *p)
+{
+	return k_streq(p, "/etc/resolv.conf") ||
+	       k_streq(p, "/etc/hosts") ||
+	       k_streq(p, "/etc/passwd") ||
+	       k_streq(p, "/etc/group") ||
+	       k_streq(p, "/etc/localtime");
+}
+
+static int
 is_linux_sysroot_path(const char *p)
 {
 	if (p == NULL || p[0] != '/')
 		return 0;
-	if (k_starts_with(p, "/lib/") || k_starts_with(p, "/lib64/") ||
-	    k_starts_with(p, "/usr/lib/") || k_starts_with(p, "/usr/lib64/") ||
-	    k_starts_with(p, "/etc/ld.so.") || k_starts_with(p, "/etc/apt/") ||
-	    k_starts_with(p, "/var/lib/dpkg/") || k_starts_with(p, "/var/lib/apt/") ||
-	    k_starts_with(p, "/usr/share/dpkg/") || k_starts_with(p, "/usr/share/terminfo/"))
-		return 1;
-	if (k_streq(p, "/lib") || k_streq(p, "/lib64") ||
-	    k_streq(p, "/etc/nsswitch.conf") || k_streq(p, "/etc/os-release") ||
-	    k_streq(p, "/etc/debian_version") || k_streq(p, "/var/lib/dpkg") ||
-	    k_streq(p, "/etc/ssl/certs/ca-certificates.crt"))
-		return 1;
-	return 0;
+	if (g_linux_root[0] != 0 && path_in_tree(p, g_linux_root))
+		return 0;
+	if (is_host_only_etc(p))
+		return 0;
+
+	return path_in_tree(p, "/lib") ||
+	       path_in_tree(p, "/lib64") ||
+	       path_in_tree(p, "/usr/lib") ||
+	       path_in_tree(p, "/usr/lib64") ||
+	       path_in_tree(p, "/etc") ||
+	       path_in_tree(p, "/usr/share") ||
+	       path_in_tree(p, "/var/lib/dpkg") ||
+	       path_in_tree(p, "/var/lib/apt") ||
+	       path_in_tree(p, "/var/cache/apt");
 }
 
 static const char *
@@ -2856,6 +2887,23 @@ is_linux_elf_binary(const char *path)
 }
 
 static int
+append_loader_argv(const char **dst, int max)
+{
+	int idx = 0;
+	dst[idx++] = g_loader_path;
+	if (g_linux_root[0] != 0 &&
+	    !k_streq(g_linux_root, "/compat/linux") && idx + 2 < max) {
+		dst[idx++] = "-r";
+		dst[idx++] = g_linux_root;
+	}
+	if (g_trace_syscalls && idx + 1 < max)
+		dst[idx++] = "-t";
+	if (idx + 1 < max)
+		dst[idx++] = "--";
+	return idx;
+}
+
+static int
 try_exec_linux_root_script(const char *path, uint64_t argv_ptr,
     uint64_t envp_ptr, int64_t *out_ret)
 {
@@ -2914,12 +2962,13 @@ try_exec_linux_root_script(const char *path, uint64_t argv_ptr,
 
 	const char *new_argv[256];
 	const char *const *orig = (const char *const *)(uintptr_t)argv_ptr;
-	int idx = 0;
-	new_argv[idx++] = g_loader_path;
-	new_argv[idx++] = cand;
-	if (iarg[0] != 0)
+	int idx = append_loader_argv(new_argv, 255);
+	if (idx < 255)
+		new_argv[idx++] = cand;
+	if (iarg[0] != 0 && idx < 255)
 		new_argv[idx++] = iarg;
-	new_argv[idx++] = path;
+	if (idx < 255)
+		new_argv[idx++] = path;
 	if (orig != NULL && orig[0] != NULL) {
 		for (int i = 1; orig[i] != NULL && idx < 255; i++)
 			new_argv[idx++] = orig[i];
@@ -3016,9 +3065,9 @@ handle_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr)
 	if (is_linux_elf_binary(path) && g_loader_path[0] != 0) {
 		const char *new_argv[256];
 		const char *const *orig = (const char *const *)(uintptr_t)argv_ptr;
-		int idx = 0;
-		new_argv[idx++] = g_loader_path;
-		new_argv[idx++] = path;
+		int idx = append_loader_argv(new_argv, 255);
+		if (idx < 255)
+			new_argv[idx++] = path;
 		if (orig != NULL && orig[0] != NULL) {
 			for (int i = 1; orig[i] != NULL && idx < 255; i++)
 				new_argv[idx++] = orig[i];
@@ -4918,6 +4967,9 @@ handle_setsockopt(uint64_t fd, uint64_t llevel, uint64_t lopt, uint64_t val,
 		if (nl != NULL)
 			return 0;
 	}
+	if (((int)llevel == L_IPPROTO_IP && (int)lopt == L_IP_RECVERR) ||
+	    ((int)llevel == L_IPPROTO_IPV6 && (int)lopt == L_IPV6_RECVERR))
+		return 0;
 	int dlevel = 0, dopt = 0;
 	int err = linux_sockopt_to_dfly((int)llevel, (int)lopt, &dlevel, &dopt);
 	if (err < 0)
@@ -5025,6 +5077,31 @@ handle_sendmsg(uint64_t fd, uint64_t msg_ptr, uint64_t lflags)
 
 	return bsd_neg_to_linux(dfly_syscall3(DFLY_SYS_sendmsg, fd,
 	    (uint64_t)(uintptr_t)&dm, linux_msgflags_to_dfly(lflags)));
+}
+
+static int64_t
+handle_sendmmsg(uint64_t fd, uint64_t msgvec_ptr, uint64_t vlen,
+    uint64_t lflags)
+{
+	if (vlen == 0)
+		return 0;
+	if (msgvec_ptr == 0)
+		return -L_EFAULT;
+	if (vlen > 1024)
+		vlen = 1024;
+
+	struct linux_mmsghdr *vec =
+	    (struct linux_mmsghdr *)(uintptr_t)msgvec_ptr;
+	uint64_t sent = 0;
+	for (uint64_t i = 0; i < vlen; i++) {
+		int64_t r = handle_sendmsg(fd,
+		    (uint64_t)(uintptr_t)&vec[i].msg_hdr, lflags);
+		if (r < 0)
+			return (sent > 0) ? (int64_t)sent : r;
+		vec[i].msg_len = (uint32_t)r;
+		sent++;
+	}
+	return (int64_t)sent;
 }
 
 static int64_t
@@ -5658,6 +5735,34 @@ handle_rt_sigreturn(struct sud_uframe *uf, int *skip_rax_write)
 	return -L_EINVAL;
 }
 
+struct linux_pselect6_sig {
+	uint64_t	ss_ptr;
+	uint64_t	ss_len;
+};
+
+static int64_t
+handle_pselect6(uint64_t nfds, uint64_t rfds, uint64_t wfds, uint64_t efds,
+    uint64_t ts_ptr, uint64_t sigarg_ptr)
+{
+	struct dfly_sigset dmask;
+	uint64_t dmask_ptr = 0;
+	if (sigarg_ptr != 0) {
+		struct linux_pselect6_sig sa;
+		k_memcpy(&sa, (const void *)(uintptr_t)sigarg_ptr, sizeof(sa));
+		if (sa.ss_ptr != 0) {
+			if (sa.ss_len < 8)
+				return -L_EINVAL;
+			uint64_t lmask = 0;
+			k_memcpy(&lmask, (const void *)(uintptr_t)sa.ss_ptr,
+			    sizeof(lmask));
+			linux_sigset_to_dfly(lmask, &dmask);
+			dmask_ptr = (uint64_t)(uintptr_t)&dmask;
+		}
+	}
+	return bsd_neg_to_linux(dfly_syscall6(DFLY_SYS_pselect,
+	    nfds, rfds, wfds, efds, ts_ptr, dmask_ptr));
+}
+
 void
 sud_handle_syscall(struct sud_uframe *uf)
 {
@@ -5777,6 +5882,10 @@ sud_handle_syscall(struct sud_uframe *uf)
 		}
 		break;
 	}
+	case L_SYS_select:
+		ret = bsd_neg_to_linux(dfly_syscall5(DFLY_SYS_select,
+		    uf->rdi, uf->rsi, uf->rdx, uf->r10, uf->r8));
+		break;
 	case L_SYS_sched_yield:
 		ret = bsd_neg_to_linux(dfly_syscall0(DFLY_SYS_sched_yield));
 		break;
@@ -6291,9 +6400,16 @@ sud_handle_syscall(struct sud_uframe *uf)
 	case L_SYS_prlimit64:
 		ret = handle_prlimit64(uf->rdi, uf->rsi, uf->rdx, uf->r10);
 		break;
+	case L_SYS_sendmmsg:
+		ret = handle_sendmmsg(uf->rdi, uf->rsi, uf->rdx, uf->r10);
+		break;
 	case L_SYS_getrandom:
 		ret = bsd_neg_to_linux(
 		    dfly_syscall3(DFLY_SYS_getrandom, uf->rdi, uf->rsi, uf->rdx));
+		break;
+	case L_SYS_pselect6:
+		ret = handle_pselect6(uf->rdi, uf->rsi, uf->rdx, uf->r10,
+		    uf->r8, uf->r9);
 		break;
 	case L_SYS_ppoll:
 		ret = handle_ppoll(uf->rdi, uf->rsi, uf->rdx);

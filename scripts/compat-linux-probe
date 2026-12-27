@@ -16,6 +16,7 @@ agy_deb=$(cat /etc/debian_version)
 agy_stat=$(stat -c %s /etc/debian_version)
 agy_gzip=$(command -v gzip)
 agy_native_os=$(/usr/bin/uname -s)
+agy_dns=$(getent ahosts example.com | head -n 1 || true)
 echo "AGY_PROBE_OS=$agy_os"
 echo "AGY_PROBE_ARCH=$agy_arch"
 echo "AGY_PROBE_LONG_BIT=$agy_lb"
@@ -26,10 +27,14 @@ echo "AGY_PROBE_DEBIAN_VERSION=$agy_deb"
 echo "AGY_PROBE_STAT_BYTES=$agy_stat"
 echo "AGY_PROBE_GZIP=$agy_gzip"
 echo "AGY_NATIVE_PASSTHROUGH_OS=$agy_native_os"
+echo "AGY_PROBE_DNS=$agy_dns"
+[ -z "${GODEBUG:-}" ]
+[ -z "${SSL_CERT_FILE:-}" ]
 [ "$agy_os" = "Linux" ]
 [ "$agy_arch" = "x86_64" ]
 [ "$agy_lb" = "64" ]
 case "$agy_gnu" in glibc\ 2.*) ;; *) exit 1 ;; esac
 [ "$agy_native_os" = "DragonFly" ]
+[ -n "$agy_dns" ]
 echo "AGY_SSH_PROBE_PASS"
 PROBE_SH

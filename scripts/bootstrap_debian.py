@@ -357,10 +357,17 @@ def main():
     # Config files
     with open(os.path.join(target, "etc/nsswitch.conf"), "w") as f:
         f.write("passwd:         files\ngroup:          files\nshadow:         files\nhosts:          files dns\n")
+    host_conf = os.path.join(target, "etc/host.conf")
+    if not os.path.exists(host_conf):
+        with open(host_conf, "w") as f:
+            f.write("multi on\n")
     with open(os.path.join(target, "etc/ld.so.conf"), "w") as f:
         f.write("/lib/x86_64-linux-gnu\n/usr/lib/x86_64-linux-gnu\n")
     if os.path.exists(CACERT):
         shutil.copy2(CACERT, os.path.join(target, "etc/ssl/certs/ca-certificates.crt"))
+    cert_pem = os.path.join(target, "etc/ssl/cert.pem")
+    if not os.path.lexists(cert_pem):
+        os.symlink("certs/ca-certificates.crt", cert_pem)
 
     dpkg_status = os.path.join(target, "var/lib/dpkg/status")
     with open(dpkg_status, "w") as f:

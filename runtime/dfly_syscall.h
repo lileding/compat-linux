@@ -27,6 +27,7 @@
 #define DFLY_SYS_getpgrp	81
 #define DFLY_SYS_dup2		90
 #define DFLY_SYS_fcntl		92
+#define DFLY_SYS_select		93
 #define DFLY_SYS_gettimeofday	116
 #define DFLY_SYS_readv		120
 #define DFLY_SYS_writev		121
@@ -57,6 +58,7 @@
 #define DFLY_SYS_lwp_create	495
 #define DFLY_SYS_lwp_gettid	496
 #define DFLY_SYS_lwp_kill	497
+#define DFLY_SYS_pselect	499
 #define DFLY_SYS_openat		504
 #define DFLY_SYS_fstatat	505
 #define DFLY_SYS_faccessat	509
@@ -496,7 +498,7 @@ dfly_syscall0(uint64_t nr)
 	    "setc %1"
 	    : "=a"(ret), "=qm"(err)
 	    : "a"(nr)
-	    : "rcx", "r10", "r11", "memory");
+	    : "rdx", "rcx", "r10", "r11", "memory");
 	return err ? -ret : ret;
 }
 
@@ -510,7 +512,7 @@ dfly_syscall1(uint64_t nr, uint64_t a1)
 	    "setc %1"
 	    : "=a"(ret), "=qm"(err)
 	    : "a"(nr), "D"(a1)
-	    : "rcx", "r10", "r11", "memory");
+	    : "rdx", "rcx", "r10", "r11", "memory");
 	return err ? -ret : ret;
 }
 
@@ -524,7 +526,7 @@ dfly_syscall2(uint64_t nr, uint64_t a1, uint64_t a2)
 	    "setc %1"
 	    : "=a"(ret), "=qm"(err)
 	    : "a"(nr), "D"(a1), "S"(a2)
-	    : "rcx", "r10", "r11", "memory");
+	    : "rdx", "rcx", "r10", "r11", "memory");
 	return err ? -ret : ret;
 }
 
@@ -536,8 +538,8 @@ dfly_syscall3(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3)
 	__asm__ __volatile__(
 	    "syscall\n\t"
 	    "setc %1"
-	    : "=a"(ret), "=qm"(err)
-	    : "a"(nr), "D"(a1), "S"(a2), "d"(a3)
+	    : "=a"(ret), "=qm"(err), "+d"(a3)
+	    : "a"(nr), "D"(a1), "S"(a2)
 	    : "rcx", "r10", "r11", "memory");
 	return err ? -ret : ret;
 }
@@ -551,8 +553,8 @@ dfly_syscall4(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4)
 	__asm__ __volatile__(
 	    "syscall\n\t"
 	    "setc %1"
-	    : "=a"(ret), "=qm"(err), "+r"(r10)
-	    : "a"(nr), "D"(a1), "S"(a2), "d"(a3)
+	    : "=a"(ret), "=qm"(err), "+d"(a3), "+r"(r10)
+	    : "a"(nr), "D"(a1), "S"(a2)
 	    : "rcx", "r11", "memory");
 	return err ? -ret : ret;
 }
@@ -568,8 +570,8 @@ dfly_syscall5(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
 	__asm__ __volatile__(
 	    "syscall\n\t"
 	    "setc %1"
-	    : "=a"(ret), "=qm"(err), "+r"(r10)
-	    : "a"(nr), "D"(a1), "S"(a2), "d"(a3), "r"(r8)
+	    : "=a"(ret), "=qm"(err), "+d"(a3), "+r"(r10)
+	    : "a"(nr), "D"(a1), "S"(a2), "r"(r8)
 	    : "rcx", "r11", "memory");
 	return err ? -ret : ret;
 }
@@ -586,8 +588,8 @@ dfly_syscall6(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
 	__asm__ __volatile__(
 	    "syscall\n\t"
 	    "setc %1"
-	    : "=a"(ret), "=qm"(err), "+r"(r10)
-	    : "a"(nr), "D"(a1), "S"(a2), "d"(a3), "r"(r8), "r"(r9)
+	    : "=a"(ret), "=qm"(err), "+d"(a3), "+r"(r10)
+	    : "a"(nr), "D"(a1), "S"(a2), "r"(r8), "r"(r9)
 	    : "rcx", "r11", "memory");
 	return err ? -ret : ret;
 }
@@ -607,8 +609,8 @@ dfly_syscall7(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3,
 	    "syscall\n\t"
 	    "setc %1\n\t"
 	    "addq $16, %%rsp"
-	    : "=a"(ret), "=qm"(err), "+r"(r10)
-	    : "a"(nr), "D"(a1), "S"(a2), "d"(a3), "r"(r8), "r"(r9),
+	    : "=a"(ret), "=qm"(err), "+d"(a3), "+r"(r10)
+	    : "a"(nr), "D"(a1), "S"(a2), "r"(r8), "r"(r9),
 	      [arg7]"r"(a7)
 	    : "rcx", "r11", "memory");
 	return err ? -ret : ret;

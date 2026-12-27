@@ -379,15 +379,26 @@ resolve_interp_path(const char *interp, char *out, size_t outsz)
 	return interp;
 }
 
+static void
+usage(const char *prog, FILE *out)
+{
+	fprintf(out,
+	    "Usage: %s [-r <sysroot>] [-t] [-h] [--] <linux-elf64-binary> [args...]\n"
+	    "\n"
+	    "Options:\n"
+	    "  -r, --root <dir>  Linux sysroot overlay (default: /compat/linux)\n"
+	    "  -t, --trace       Trace translated Linux syscalls to stderr\n"
+	    "  -h, --help        Show this help and exit\n"
+	    "\n"
+	    "Environment (optional; CLI flags take precedence):\n"
+	    "  COMPAT_LINUX_ROOT   Same as -r\n"
+	    "  COMPAT_LINUX_TRACE  Same as -t when set\n",
+	    prog);
+}
+
 int
 main(int argc, char **argv, char **envp)
 {
-	if (argc < 2) {
-		fprintf(stderr, "Usage: %s <linux-elf64-binary> [args...]\n",
-		    argv[0]);
-		return 1;
-	}
-
 	if (getenv("COMPAT_LINUX_TRACE") != NULL ||
 	    getenv("DFLY_LINUX_TRACE") != NULL)
 		g_trace_syscalls = 1;
@@ -397,12 +408,53 @@ main(int argc, char **argv, char **envp)
 		lroot = getenv("DFLY_LINUX_ROOT");
 	if (lroot == NULL)
 		lroot = "/compat/linux";
+
+	int argi = 1;
+	while (argi < argc && argv[argi][0] == '-' && argv[argi][1] != '\0') {
+		const char *opt = argv[argi];
+		if (strcmp(opt, "--") == 0) {
+			argi++;
+			break;
+		} else if (strcmp(opt, "-h") == 0 ||
+		    strcmp(opt, "--help") == 0) {
+			usage(argv[0], stdout);
+			return 0;
+		} else if (strcmp(opt, "-t") == 0 ||
+		    strcmp(opt, "--trace") == 0) {
+			g_trace_syscalls = 1;
+			argi++;
+		} else if (strcmp(opt, "-r") == 0 ||
+		    strcmp(opt, "--root") == 0) {
+			if (argi + 1 >= argc) {
+				fprintf(stderr, "%s: %s requires an argument\n",
+				    argv[0], opt);
+				usage(argv[0], stderr);
+				return 2;
+			}
+			lroot = argv[argi + 1];
+			argi += 2;
+		} else {
+			fprintf(stderr, "%s: unknown option: %s\n",
+			    argv[0], opt);
+			usage(argv[0], stderr);
+			return 2;
+		}
+	}
+
+	if (argi >= argc) {
+		usage(argv[0], stderr);
+		return 1;
+	}
+
 	snprintf(g_linux_root, sizeof(g_linux_root), "%s", lroot);
+	size_t rlen = strlen(g_linux_root);
+	while (rlen > 1 && g_linux_root[rlen - 1] == '/')
+		g_linux_root[--rlen] = '\0';
 
 	if (realpath(argv[0], g_loader_path) == NULL)
 		snprintf(g_loader_path, sizeof(g_loader_path), "%s", argv[0]);
 
-	const char *elf_path = argv[1];
+	const char *elf_path = argv[argi];
 	snprintf(g_guest_exe_path, sizeof(g_guest_exe_path), "%s", elf_path);
 
 	struct loaded_elf main_elf;
@@ -443,10 +495,10 @@ main(int argc, char **argv, char **envp)
 	uint64_t at_platform = push_bytes(&sp_bytes, "x86_64", 7);
 	uint64_t at_execfn = push_bytes(&sp_bytes, elf_path, strlen(elf_path) + 1);
 
-	int guest_argc = argc - 1;
+	int guest_argc = argc - argi;
 	uint64_t *guest_argv_ptrs = calloc((size_t)guest_argc + 1, sizeof(uint64_t));
 	for (int i = guest_argc - 1; i >= 0; i--) {
-		const char *s = argv[i + 1];
+		const char *s = argv[argi + i];
 		guest_argv_ptrs[i] = push_bytes(&sp_bytes, s, strlen(s) + 1);
 	}
 
