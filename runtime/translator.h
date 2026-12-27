@@ -219,6 +219,24 @@ int64_t handle_rt_sigprocmask(uint64_t lhow, uint64_t set_ptr,
 int64_t handle_rt_sigpending(uint64_t set_ptr, uint64_t sigsetsize);
 int64_t handle_rt_sigtimedwait(uint64_t uthese_ptr, uint64_t uinfo_ptr,
     uint64_t uts_ptr, uint64_t sigsetsize);
+
+/* tr_ipc.c */
+int64_t handle_shmget(uint64_t key, uint64_t size, uint64_t shmflg);
+int64_t handle_shmat(uint64_t shmid, uint64_t shmaddr, uint64_t shmflg);
+int64_t handle_shmctl(uint64_t shmid, uint64_t cmd, uint64_t buf_ptr);
+int64_t handle_shmdt(uint64_t shmaddr);
+int64_t handle_semget(uint64_t key, uint64_t nsems, uint64_t semflg);
+int64_t handle_semop(uint64_t semid, uint64_t sops_ptr, uint64_t nsops);
+int64_t handle_semtimedop(uint64_t semid, uint64_t sops_ptr, uint64_t nsops,
+    uint64_t ts_ptr);
+int64_t handle_semctl(uint64_t semid, uint64_t semnum, uint64_t cmd,
+    uint64_t arg);
+int64_t handle_msgget(uint64_t key, uint64_t msgflg);
+int64_t handle_msgsnd(uint64_t msqid, uint64_t msgp, uint64_t msgsz,
+    uint64_t msgflg);
+int64_t handle_msgrcv(uint64_t msqid, uint64_t msgp, uint64_t msgsz,
+    uint64_t msgtyp, uint64_t msgflg);
+int64_t handle_msgctl(uint64_t msqid, uint64_t cmd, uint64_t buf_ptr);
 int64_t handle_sigaltstack(struct sud_uframe *uf, uint64_t ss_ptr,
     uint64_t oss_ptr);
 int64_t handle_rt_sigreturn(struct sud_uframe *uf, int *skip_rax_write);

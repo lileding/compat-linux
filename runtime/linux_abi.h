@@ -33,6 +33,9 @@
 #define L_SYS_mremap		25
 #define L_SYS_msync		26
 #define L_SYS_madvise		28
+#define L_SYS_shmget		29
+#define L_SYS_shmat		30
+#define L_SYS_shmctl		31
 #define L_SYS_dup		32
 #define L_SYS_dup2		33
 #define L_SYS_pause		34
@@ -65,6 +68,14 @@
 #define L_SYS_exit		60
 #define L_SYS_kill		62
 #define L_SYS_uname		63
+#define L_SYS_semget		64
+#define L_SYS_semop		65
+#define L_SYS_semctl		66
+#define L_SYS_shmdt		67
+#define L_SYS_msgget		68
+#define L_SYS_msgsnd		69
+#define L_SYS_msgrcv		70
+#define L_SYS_msgctl		71
 #define L_SYS_fcntl		72
 #define L_SYS_flock		73
 #define L_SYS_fsync		74
@@ -145,6 +156,7 @@
 #define L_SYS_epoll_create	213
 #define L_SYS_getdents64	217
 #define L_SYS_set_tid_address	218
+#define L_SYS_semtimedop	220
 #define L_SYS_timer_create	222
 #define L_SYS_timer_settime	223
 #define L_SYS_timer_gettime	224
@@ -220,6 +232,87 @@
 #define L_MCL_FUTURE		2
 #define L_MSG_WAITFORONE	0x10000
 #define L_STATX_BASIC_STATS	0x000007ffU
+
+/* Linux SysV IPC constants and structs */
+#define L_IPC_RMID		0
+#define L_IPC_SET		1
+#define L_IPC_STAT		2
+#define L_IPC_INFO		3
+#define L_IPC_64		0x100
+#define L_IPC_NOWAIT		04000
+#define L_SHM_RDONLY		010000
+#define L_SHM_RND		020000
+#define L_SHM_LOCK		11
+#define L_SHM_UNLOCK		12
+#define L_GETPID		11
+#define L_GETVAL		12
+#define L_GETALL		13
+#define L_GETNCNT		14
+#define L_GETZCNT		15
+#define L_SETVAL		16
+#define L_SETALL		17
+
+struct linux_ipc_perm {
+	int32_t		key;
+	uint32_t	uid;
+	uint32_t	gid;
+	uint32_t	cuid;
+	uint32_t	cgid;
+	uint32_t	mode;
+	uint16_t	seq;
+	uint16_t	pad2;
+	uint64_t	r1;
+	uint64_t	r2;
+};
+_Static_assert(sizeof(struct linux_ipc_perm) == 48, "linux_ipc_perm size");
+
+struct linux_shmid_ds {
+	struct linux_ipc_perm shm_perm;
+	uint64_t	shm_segsz;
+	int64_t		shm_atime;
+	int64_t		shm_dtime;
+	int64_t		shm_ctime;
+	int32_t		shm_cpid;
+	int32_t		shm_lpid;
+	uint64_t	shm_nattch;
+	uint64_t	r5;
+	uint64_t	r6;
+};
+_Static_assert(sizeof(struct linux_shmid_ds) == 112, "linux_shmid_ds size");
+
+struct linux_semid_ds {
+	struct linux_ipc_perm sem_perm;
+	int64_t		sem_otime;
+	uint64_t	otime_hi;
+	int64_t		sem_ctime;
+	uint64_t	ctime_hi;
+	uint64_t	sem_nsems;
+	uint64_t	r3;
+	uint64_t	r4;
+};
+_Static_assert(sizeof(struct linux_semid_ds) == 104, "linux_semid_ds size");
+
+struct linux_msqid_ds {
+	struct linux_ipc_perm msg_perm;
+	int64_t		msg_stime;
+	int64_t		msg_rtime;
+	int64_t		msg_ctime;
+	uint64_t	msg_cbytes;
+	uint64_t	msg_qnum;
+	uint64_t	msg_qbytes;
+	int32_t		msg_lspid;
+	int32_t		msg_lrpid;
+	uint64_t	r4;
+	uint64_t	r5;
+};
+_Static_assert(sizeof(struct linux_msqid_ds) == 120, "linux_msqid_ds size");
+
+struct linux_sembuf {
+	uint16_t	sem_num;
+	int16_t		sem_op;
+	int16_t		sem_flg;
+};
+_Static_assert(sizeof(struct linux_sembuf) == 6, "linux_sembuf size");
 
 struct linux_statx_timestamp {
 	int64_t		tv_sec;

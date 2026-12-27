@@ -675,6 +675,157 @@ ncpu_out=$(run_cl "$ROOT/usr/bin/nproc")
 [ "$ncpu_out" -ge 1 ]
 echo "Stage J PASS (nproc=$ncpu_out)"
 
+echo "=== Stage K: System V IPC ==="
+cat > "$TMPDIR/ipc_test.c" <<'EOF'
+#define _GNU_SOURCE
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ipc.h>
+#include <sys/msg.h>
+#include <sys/sem.h>
+#include <sys/shm.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+union semun {
+	int val;
+	struct semid_ds *buf;
+	unsigned short *array;
+};
+
+struct test_msg {
+	long mtype;
+	char mtext[32];
+};
+
+static int g_shmid = -1;
+static int g_semid = -1;
+static int g_msqid = -1;
+
+static void cleanup(void) {
+	if (g_shmid >= 0) shmctl(g_shmid, IPC_RMID, NULL);
+	if (g_semid >= 0) semctl(g_semid, 0, IPC_RMID);
+	if (g_msqid >= 0) msgctl(g_msqid, IPC_RMID, NULL);
+}
+
+int main(void) {
+	int rc = 0;
+
+	/* 1. Shared memory */
+	g_shmid = shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0600);
+	if (g_shmid < 0) { rc = 1; goto out; }
+	char *p = shmat(g_shmid, NULL, 0);
+	if (p == (char *)-1) { rc = 2; goto out; }
+	struct shmid_ds shds;
+	memset(&shds, 0, sizeof(shds));
+	if (shmctl(g_shmid, IPC_STAT, &shds) != 0 ||
+	    shds.shm_segsz != 4096 || shds.shm_nattch != 1) {
+		rc = 3;
+		shmdt(p);
+		goto out;
+	}
+	pid_t pid = fork();
+	if (pid == 0) {
+		strcpy(p, "hello sysv shm");
+		_exit(0);
+	}
+	int st = 0;
+	waitpid(pid, &st, 0);
+	if (!WIFEXITED(st) || WEXITSTATUS(st) != 0 ||
+	    strcmp(p, "hello sysv shm") != 0) {
+		rc = 4;
+		shmdt(p);
+		goto out;
+	}
+	if (shmdt(p) != 0) { rc = 5; goto out; }
+	if (shmctl(g_shmid, IPC_RMID, NULL) != 0) { rc = 6; goto out; }
+	g_shmid = -1;
+
+	/* 2. Semaphores */
+	g_semid = semget(IPC_PRIVATE, 2, IPC_CREAT | 0600);
+	if (g_semid < 0) { rc = 10; goto out; }
+	union semun su;
+	su.val = 7;
+	if (semctl(g_semid, 0, SETVAL, su) != 0) { rc = 11; goto out; }
+	if (semctl(g_semid, 0, GETVAL) != 7) { rc = 12; goto out; }
+	unsigned short vals[2] = { 3, 9 }, got[2] = { 0, 0 };
+	su.array = vals;
+	if (semctl(g_semid, 0, SETALL, su) != 0) { rc = 13; goto out; }
+	su.array = got;
+	if (semctl(g_semid, 0, GETALL, su) != 0 || got[0] != 3 || got[1] != 9) {
+		rc = 14;
+		goto out;
+	}
+	struct semid_ds seds;
+	memset(&seds, 0, sizeof(seds));
+	su.buf = &seds;
+	if (semctl(g_semid, 0, IPC_STAT, su) != 0 || seds.sem_nsems != 2) {
+		rc = 15;
+		goto out;
+	}
+	pid = fork();
+	if (pid == 0) {
+		struct sembuf op = { 0, 2, 0 };
+		_exit(semop(g_semid, &op, 1) == 0 ? 0 : 1);
+	}
+	waitpid(pid, &st, 0);
+	if (!WIFEXITED(st) || WEXITSTATUS(st) != 0 ||
+	    semctl(g_semid, 0, GETVAL) != 5) {
+		rc = 16;
+		goto out;
+	}
+	struct sembuf dec = { 0, -10, 0 };
+	struct timespec tmo = { 0, 20000000 };
+	errno = 0;
+	if (semtimedop(g_semid, &dec, 1, &tmo) != -1 || errno != EAGAIN) {
+		rc = 17;
+		goto out;
+	}
+	if (semctl(g_semid, 0, IPC_RMID) != 0) { rc = 18; goto out; }
+	g_semid = -1;
+
+	/* 3. Message queues */
+	g_msqid = msgget(IPC_PRIVATE, IPC_CREAT | 0600);
+	if (g_msqid < 0) { rc = 20; goto out; }
+	struct test_msg s = { 7, "hello sysv msg" }, r;
+	if (msgsnd(g_msqid, &s, strlen(s.mtext) + 1, 0) != 0) {
+		rc = 21;
+		goto out;
+	}
+	struct msqid_ds mqds;
+	memset(&mqds, 0, sizeof(mqds));
+	if (msgctl(g_msqid, IPC_STAT, &mqds) != 0 || mqds.msg_qnum != 1) {
+		rc = 22;
+		goto out;
+	}
+	memset(&r, 0, sizeof(r));
+	if (msgrcv(g_msqid, &r, sizeof(r.mtext), 7, 0) != (ssize_t)(strlen(s.mtext) + 1) ||
+	    strcmp(r.mtext, "hello sysv msg") != 0) {
+		rc = 23;
+		goto out;
+	}
+	errno = 0;
+	if (msgrcv(g_msqid, &r, sizeof(r.mtext), 7, IPC_NOWAIT) != -1 ||
+	    errno != ENOMSG) {
+		rc = 24;
+		goto out;
+	}
+	if (msgctl(g_msqid, IPC_RMID, NULL) != 0) { rc = 25; goto out; }
+	g_msqid = -1;
+
+	puts("IPC_STAGE_OK");
+out:
+	cleanup();
+	return rc;
+}
+EOF
+run_cl "$ROOT/usr/bin/gcc" -O2 "$TMPDIR/ipc_test.c" -o "$TMPDIR/ipc_test"
+out=$(run_cl "$TMPDIR/ipc_test")
+[ "$out" = "IPC_STAGE_OK" ]
+echo "Stage K PASS"
+
 if grep -q "UNIMPLEMENTED" "$ERR_LOG"; then
 	echo "FAIL: UNIMPLEMENTED syscall detected:" >&2
 	grep "UNIMPLEMENTED" "$ERR_LOG" >&2

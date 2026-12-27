@@ -179,6 +179,8 @@ bsd_neg_to_linux(int64_t ret)
 	case 65: return -L_EHOSTUNREACH;
 	case 66: return -L_ENOTEMPTY;
 	case 78: return -L_ENOSYS;
+	case 82: return -43;		/* BSD EIDRM -> Linux EIDRM */
+	case 83: return -42;		/* BSD ENOMSG -> Linux ENOMSG */
 	case 84: return -75;		/* EOVERFLOW */
 	default: return -e;
 	}

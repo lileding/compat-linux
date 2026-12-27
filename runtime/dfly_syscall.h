@@ -149,10 +149,90 @@
 #define DFLY_SYS_sigtimedwait	345
 #define DFLY_SYS_mlock		203
 #define DFLY_SYS_munlock	204
+#define DFLY_SYS___semctl	220
+#define DFLY_SYS_semget		221
+#define DFLY_SYS_semop		222
+#define DFLY_SYS_msgctl		224
+#define DFLY_SYS_msgget		225
+#define DFLY_SYS_msgsnd		226
+#define DFLY_SYS_msgrcv		227
+#define DFLY_SYS_shmat		228
+#define DFLY_SYS_shmctl		229
+#define DFLY_SYS_shmdt		230
+#define DFLY_SYS_shmget		231
 #define DFLY_SYS_mlockall	324
 #define DFLY_SYS_munlockall	325
 #define DFLY_SYS_lwp_setaffinity 544
 #define DFLY_SYS_closefrom	474
+
+#define DFLY_IPC_RMID		0
+#define DFLY_IPC_SET		1
+#define DFLY_IPC_STAT		2
+#define DFLY_GETNCNT		3
+#define DFLY_GETPID		4
+#define DFLY_GETVAL		5
+#define DFLY_GETALL		6
+#define DFLY_GETZCNT		7
+#define DFLY_SETVAL		8
+#define DFLY_SETALL		9
+
+struct dfly_ipc_perm {
+	uint32_t	cuid;
+	uint32_t	cgid;
+	uint32_t	uid;
+	uint32_t	gid;
+	uint16_t	mode;
+	uint16_t	seq;
+	uint32_t	pad0;
+	int64_t		key;
+};
+_Static_assert(sizeof(struct dfly_ipc_perm) == 32, "dfly_ipc_perm size");
+
+struct dfly_shmid_ds {
+	struct dfly_ipc_perm shm_perm;
+	uint64_t	shm_segsz;
+	int32_t		shm_lpid;
+	int32_t		shm_cpid;
+	uint32_t	shm_nattch;
+	uint32_t	pad0;
+	int64_t		shm_atime;
+	int64_t		shm_dtime;
+	int64_t		shm_ctime;
+	void		*shm_internal;
+};
+_Static_assert(sizeof(struct dfly_shmid_ds) == 88, "dfly_shmid_ds size");
+
+struct dfly_semid_ds {
+	struct dfly_ipc_perm sem_perm;
+	void		*sem_base;
+	uint16_t	sem_nsems;
+	uint16_t	pad0[3];
+	int64_t		sem_otime;
+	int64_t		sem_pad1;
+	int64_t		sem_ctime;
+	int64_t		sem_pad2;
+	int64_t		sem_pad3[4];
+};
+_Static_assert(sizeof(struct dfly_semid_ds) == 112, "dfly_semid_ds size");
+
+struct dfly_msqid_ds {
+	struct dfly_ipc_perm msg_perm;
+	void		*msg_first;
+	void		*msg_last;
+	uint64_t	msg_cbytes;
+	uint64_t	msg_qnum;
+	uint64_t	msg_qbytes;
+	int32_t		msg_lspid;
+	int32_t		msg_lrpid;
+	int64_t		msg_stime;
+	int64_t		msg_pad1;
+	int64_t		msg_rtime;
+	int64_t		msg_pad2;
+	int64_t		msg_ctime;
+	int64_t		msg_pad3;
+	int64_t		msg_pad4[4];
+};
+_Static_assert(sizeof(struct dfly_msqid_ds) == 160, "dfly_msqid_ds size");
 
 #define DFLY_MCL_CURRENT	0x0001
 #define DFLY_MCL_FUTURE		0x0002

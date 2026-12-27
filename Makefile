@@ -21,7 +21,7 @@ FREESTAND_CFLAGS= -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector 
 		$(SUD_INC)
 
 TR_HDRS=	$(ROOT)/runtime/dfly_syscall.h $(ROOT)/runtime/linux_abi.h $(ROOT)/runtime/translator.h $(SUD_DEP)
-TR_SRCS=	tr_util tr_fs tr_procfs tr_fd tr_proc tr_net tr_sig tr_dispatch
+TR_SRCS=	tr_util tr_fs tr_procfs tr_fd tr_proc tr_net tr_sig tr_ipc tr_dispatch
 TR_OBJS=	$(TR_SRCS:%=$(ROOT)/build/%.o)
 
 all: runtime tests

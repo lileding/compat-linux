@@ -1591,6 +1591,43 @@ sud_handle_syscall(struct sud_uframe *uf)
 			ret = 0;
 		}
 		break;
+	case L_SYS_shmget:
+		ret = handle_shmget(uf->rdi, uf->rsi, uf->rdx);
+		break;
+	case L_SYS_shmat:
+		ret = handle_shmat(uf->rdi, uf->rsi, uf->rdx);
+		break;
+	case L_SYS_shmctl:
+		ret = handle_shmctl(uf->rdi, uf->rsi, uf->rdx);
+		break;
+	case L_SYS_shmdt:
+		ret = handle_shmdt(uf->rdi);
+		break;
+	case L_SYS_semget:
+		ret = handle_semget(uf->rdi, uf->rsi, uf->rdx);
+		break;
+	case L_SYS_semop:
+		ret = handle_semop(uf->rdi, uf->rsi, uf->rdx);
+		break;
+	case L_SYS_semtimedop:
+		ret = handle_semtimedop(uf->rdi, uf->rsi, uf->rdx, uf->r10);
+		break;
+	case L_SYS_semctl:
+		ret = handle_semctl(uf->rdi, uf->rsi, uf->rdx, uf->r10);
+		break;
+	case L_SYS_msgget:
+		ret = handle_msgget(uf->rdi, uf->rsi);
+		break;
+	case L_SYS_msgsnd:
+		ret = handle_msgsnd(uf->rdi, uf->rsi, uf->rdx, uf->r10);
+		break;
+	case L_SYS_msgrcv:
+		ret = handle_msgrcv(uf->rdi, uf->rsi, uf->rdx, uf->r10,
+		    uf->r8);
+		break;
+	case L_SYS_msgctl:
+		ret = handle_msgctl(uf->rdi, uf->rsi, uf->rdx);
+		break;
 	case L_SYS_statx:
 		ret = handle_statx(uf->rdi, uf->rsi, uf->rdx, uf->r10, uf->r8);
 		break;
