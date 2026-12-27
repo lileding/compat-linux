@@ -579,6 +579,69 @@ handle_fstatfs(uint64_t fd, uint64_t buf_ptr)
 }
 
 int64_t
+handle_getdents(uint64_t fd, uint64_t buf_ptr, uint64_t count)
+{
+	if (buf_ptr == 0)
+		return -L_EFAULT;
+	if (count < 24)
+		return -L_EINVAL;
+
+	uint8_t kbuf[4096];
+	size_t read_sz = (size_t)((count * 3ULL) / 4ULL);
+	if (read_sz > sizeof(kbuf))
+		read_sz = sizeof(kbuf);
+	if (read_sz < 64)
+		read_sz = 64;
+
+	int64_t r = dfly_syscall3(DFLY_SYS_getdents, fd,
+	    (uint64_t)(uintptr_t)kbuf, (uint64_t)read_sz);
+	if (r <= 0)
+		return bsd_neg_to_linux(r);
+
+	uint8_t *out = (uint8_t *)(uintptr_t)buf_ptr;
+	size_t in_pos = 0;
+	size_t out_pos = 0;
+	int64_t seq = 1;
+
+	while (in_pos + 16 <= (size_t)r) {
+		const struct dfly_dirent *dd =
+		    (const struct dfly_dirent *)(kbuf + in_pos);
+		size_t namlen = (size_t)dd->d_namlen;
+		if (namlen > 255)
+			break;
+		size_t d_reclen = (16 + namlen + 1 + 7) & ~(size_t)7;
+		if (in_pos + d_reclen > (size_t)r)
+			break;
+
+		size_t l_reclen = (18 + namlen + 2 + 7) & ~(size_t)7;
+		if (out_pos + l_reclen > (size_t)count)
+			break;
+
+		uint8_t *dst = out + out_pos;
+		k_bzero(dst, l_reclen);
+		uint64_t ino = dd->d_ino;
+		uint64_t doff = (uint64_t)(seq++);
+		uint16_t lr16 = (uint16_t)l_reclen;
+		uint8_t dtype = dd->d_type;
+		if (dtype == 15)
+			dtype = 0;
+		k_memcpy(dst + 0, &ino, 8);
+		k_memcpy(dst + 8, &doff, 8);
+		k_memcpy(dst + 16, &lr16, 2);
+		k_memcpy(dst + 18, dd->d_name, namlen);
+		dst[18 + namlen] = 0;
+		dst[l_reclen - 1] = dtype;
+
+		in_pos += d_reclen;
+		out_pos += l_reclen;
+	}
+
+	if (out_pos == 0 && r > 0)
+		return -L_EINVAL;
+	return (int64_t)out_pos;
+}
+
+int64_t
 handle_getdents64(uint64_t fd, uint64_t buf_ptr, uint64_t count)
 {
 	if (buf_ptr == 0)
@@ -639,6 +702,131 @@ handle_getdents64(uint64_t fd, uint64_t buf_ptr, uint64_t count)
 	if (out_pos == 0 && r > 0)
 		return -L_EINVAL;
 	return (int64_t)out_pos;
+}
+
+static int64_t
+utimes_common(uint64_t dfd, uint64_t path_ptr, uint64_t tv_ptr)
+{
+	if (path_ptr == 0)
+		return -L_EFAULT;
+	if (tv_ptr == 0)
+		return handle_utimensat(dfd, path_ptr, 0, 0);
+	struct linux_timeval tv[2];
+	k_memcpy(tv, (const void *)(uintptr_t)tv_ptr, sizeof(tv));
+	struct linux_timespec ts[2];
+	for (int i = 0; i < 2; i++) {
+		if (tv[i].tv_usec < 0 || tv[i].tv_usec >= 1000000LL)
+			return -L_EINVAL;
+		ts[i].tv_sec = tv[i].tv_sec;
+		ts[i].tv_nsec = tv[i].tv_usec * 1000LL;
+	}
+	return handle_utimensat(dfd, path_ptr, (uint64_t)(uintptr_t)ts, 0);
+}
+
+int64_t
+handle_utime(uint64_t path_ptr, uint64_t times_ptr)
+{
+	if (path_ptr == 0)
+		return -L_EFAULT;
+	if (times_ptr == 0)
+		return handle_utimensat(L_AT_FDCWD, path_ptr, 0, 0);
+	struct linux_utimbuf ub;
+	k_memcpy(&ub, (const void *)(uintptr_t)times_ptr, sizeof(ub));
+	struct linux_timespec ts[2];
+	ts[0].tv_sec = ub.actime;
+	ts[0].tv_nsec = 0;
+	ts[1].tv_sec = ub.modtime;
+	ts[1].tv_nsec = 0;
+	return handle_utimensat(L_AT_FDCWD, path_ptr,
+	    (uint64_t)(uintptr_t)ts, 0);
+}
+
+int64_t
+handle_utimes(uint64_t path_ptr, uint64_t tv_ptr)
+{
+	return utimes_common(L_AT_FDCWD, path_ptr, tv_ptr);
+}
+
+int64_t
+handle_futimesat(uint64_t dfd, uint64_t path_ptr, uint64_t tv_ptr)
+{
+	return utimes_common(dfd, path_ptr, tv_ptr);
+}
+
+int64_t
+handle_fchmodat2(uint64_t dfd, uint64_t path_ptr, uint64_t mode,
+    uint64_t lflags)
+{
+	if (lflags & ~(uint64_t)(L_AT_SYMLINK_NOFOLLOW | L_AT_EMPTY_PATH))
+		return -L_EINVAL;
+	const char *cp = (const char *)(uintptr_t)path_ptr;
+	if (cp == NULL)
+		return -L_EFAULT;
+	if ((lflags & L_AT_EMPTY_PATH) && cp[0] == 0) {
+		int64_t r = dfly_syscall2(DFLY_SYS_fchmod, dfd, mode);
+		if (g_fake_root && r == -1 /* EPERM */ && (mode & 06000)) {
+			r = dfly_syscall2(DFLY_SYS_fchmod, dfd,
+			    mode & ~06000ULL);
+		}
+		return bsd_neg_to_linux(r);
+	}
+	uint64_t dflags = 0;
+	int nofollow = (lflags & L_AT_SYMLINK_NOFOLLOW) ? 1 : 0;
+	if (nofollow)
+		dflags |= DFLY_AT_SYMLINK_NOFOLLOW;
+	char rbuf[512];
+	uint64_t ddfd = trans_dirfd((int64_t)dfd);
+	int rabs = 0;
+	int rerr = resolve_guest_path((int64_t)dfd, cp, rbuf, sizeof(rbuf),
+	    RGP_WRITE | (nofollow ? RGP_NOFOLLOW : 0), &cp, &rabs);
+	if (rerr < 0)
+		return rerr;
+	if (rabs)
+		ddfd = DFLY_AT_FDCWD;
+	int64_t r = dfly_syscall4(DFLY_SYS_fchmodat,
+	    ddfd, (uint64_t)(uintptr_t)cp, mode, dflags);
+	if (g_fake_root && r == -1 /* EPERM */ && (mode & 06000)) {
+		r = dfly_syscall4(DFLY_SYS_fchmodat,
+		    ddfd, (uint64_t)(uintptr_t)cp,
+		    mode & ~06000ULL, dflags);
+	}
+	if (nofollow && (r == -31 /* EMLINK */ || r == -79 /* EFTYPE */))
+		return -L_EOPNOTSUPP;
+	return bsd_neg_to_linux(r);
+}
+
+int64_t
+handle_openat2(uint64_t dfd, uint64_t path_ptr, uint64_t how_ptr,
+    uint64_t size)
+{
+	if (how_ptr == 0 || path_ptr == 0)
+		return -L_EFAULT;
+	if (size < sizeof(struct linux_open_how))
+		return -L_EINVAL;
+	if (size > 4096)
+		return -L_E2BIG;
+	const uint8_t *raw = (const uint8_t *)(uintptr_t)how_ptr;
+	for (uint64_t i = sizeof(struct linux_open_how); i < size; i++) {
+		if (raw[i] != 0)
+			return -L_E2BIG;
+	}
+	struct linux_open_how how;
+	k_memcpy(&how, raw, sizeof(how));
+	if (how.resolve & ~0x3fULL)
+		return -L_EINVAL;
+	if (how.mode != 0 && (how.flags & (L_O_CREAT | 0x410000ULL)) == 0)
+		return -L_EINVAL;
+	if (how.mode & ~07777ULL)
+		return -L_EINVAL;
+	if (how.resolve & ~L_RESOLVE_NO_MAGICLINKS)
+		return -L_ENOSYS;
+	if (how.resolve & L_RESOLVE_NO_MAGICLINKS) {
+		const char *p = (const char *)(uintptr_t)path_ptr;
+		uint64_t tmp = 0;
+		if (is_proc_self_exe(p) || parse_proc_self_fd(p, &tmp))
+			return -L_ELOOP;
+	}
+	return handle_openat(dfd, path_ptr, how.flags, how.mode);
 }
 
 int64_t
@@ -1169,4 +1357,49 @@ handle_pwritev(uint64_t fd, uint64_t iov_ptr, int64_t iovcnt, int64_t off)
 			break;
 	}
 	return total;
+}
+
+int64_t
+handle_preadv2(uint64_t fd, uint64_t iov_ptr, int64_t iovcnt, int64_t off,
+    uint64_t flags)
+{
+	uint64_t known = L_RWF_HIPRI | L_RWF_DSYNC | L_RWF_SYNC |
+	    L_RWF_NOWAIT | L_RWF_APPEND;
+	if (flags & ~known)
+		return -L_EOPNOTSUPP;
+	if (flags & (L_RWF_NOWAIT | L_RWF_APPEND))
+		return -L_EOPNOTSUPP;
+	if (off == -1)
+		return bsd_neg_to_linux(dfly_syscall3(DFLY_SYS_readv, fd,
+		    iov_ptr, (uint64_t)iovcnt));
+	if (off < -1)
+		return -L_EINVAL;
+	return handle_preadv(fd, iov_ptr, iovcnt, off);
+}
+
+int64_t
+handle_pwritev2(uint64_t fd, uint64_t iov_ptr, int64_t iovcnt, int64_t off,
+    uint64_t flags)
+{
+	uint64_t known = L_RWF_HIPRI | L_RWF_DSYNC | L_RWF_SYNC |
+	    L_RWF_NOWAIT | L_RWF_APPEND;
+	if (flags & ~known)
+		return -L_EOPNOTSUPP;
+	if (flags & (L_RWF_NOWAIT | L_RWF_APPEND))
+		return -L_EOPNOTSUPP;
+	int64_t r;
+	if (off == -1)
+		r = bsd_neg_to_linux(dfly_syscall3(DFLY_SYS_writev, fd,
+		    iov_ptr, (uint64_t)iovcnt));
+	else if (off < -1)
+		return -L_EINVAL;
+	else
+		r = handle_pwritev(fd, iov_ptr, iovcnt, off);
+	if (r >= 0) {
+		if (flags & L_RWF_SYNC)
+			dfly_syscall1(DFLY_SYS_fsync, fd);
+		else if (flags & L_RWF_DSYNC)
+			dfly_syscall1(DFLY_SYS_fdatasync, fd);
+	}
+	return r;
 }

@@ -910,3 +910,203 @@ handle_timer_delete(int32_t tid)
 	}
 	return 0;
 }
+
+int64_t
+handle_waitid(uint64_t idtype, uint64_t id, uint64_t infop_ptr,
+    uint64_t lopts, uint64_t rusage_ptr)
+{
+	uint64_t valid = L_WEXITED | L_WSTOPPED | L_WCONTINUED |
+	    L_WNOHANG | L_WNOWAIT;
+	if ((lopts & ~valid) != 0)
+		return -L_EINVAL;
+	if ((lopts & (L_WEXITED | L_WSTOPPED | L_WCONTINUED)) == 0)
+		return -L_EINVAL;
+
+	uint64_t didtype = 0;
+	if (idtype == L_P_ALL)
+		didtype = DFLY_P_ALL;
+	else if (idtype == L_P_PID)
+		didtype = DFLY_P_PID;
+	else if (idtype == L_P_PGID)
+		didtype = DFLY_P_PGID;
+	else
+		return -L_EINVAL;
+
+	uint64_t dopts = 0;
+	if (lopts & L_WNOHANG)    dopts |= DFLY_WNOHANG;
+	if (lopts & L_WSTOPPED)   dopts |= DFLY_WSTOPPED;
+	if (lopts & L_WEXITED)    dopts |= DFLY_WEXITED;
+	if (lopts & L_WCONTINUED) dopts |= DFLY_WCONTINUED;
+	if (lopts & L_WNOWAIT)    dopts |= DFLY_WNOWAIT;
+
+	int32_t status = 0;
+	struct dfly_wrusage wru;
+	struct dfly_siginfo dsi;
+	k_bzero(&wru, sizeof(wru));
+	k_bzero(&dsi, sizeof(dsi));
+
+	int64_t r = dfly_syscall6(DFLY_SYS_wait6, didtype, id,
+	    (uint64_t)(uintptr_t)&status, dopts,
+	    (uint64_t)(uintptr_t)&wru, (uint64_t)(uintptr_t)&dsi);
+	if (r < 0)
+		return bsd_neg_to_linux(r);
+	if (r == 0) {
+		if (infop_ptr != 0)
+			k_bzero((void *)(uintptr_t)infop_ptr,
+			    sizeof(struct linux_siginfo));
+		return 0;
+	}
+	if (infop_ptr != 0) {
+		struct linux_siginfo lsi;
+		k_bzero(&lsi, sizeof(lsi));
+		lsi.si_signo = 17; /* SIGCHLD */
+		lsi.si_errno = 0;
+		lsi.si_code = dsi.si_code;
+		int32_t cpid = (dsi.si_pid > 0) ? dsi.si_pid : (int32_t)r;
+		uint32_t cuid = (g_fake_root && dsi.si_uid == g_host_uid) ?
+		    0 : dsi.si_uid;
+		int32_t cstat = dsi.si_status;
+		if (dsi.si_code == 2 /* CLD_KILLED */ ||
+		    dsi.si_code == 3 /* CLD_DUMPED */ ||
+		    dsi.si_code == 4 /* CLD_TRAPPED */ ||
+		    dsi.si_code == 5 /* CLD_STOPPED */) {
+			cstat = dfly_sig_to_linux(cstat);
+		}
+		k_memcpy(lsi.data + 0, &cpid, 4);
+		k_memcpy(lsi.data + 4, &cuid, 4);
+		k_memcpy(lsi.data + 8, &cstat, 4);
+		k_memcpy((void *)(uintptr_t)infop_ptr, &lsi, sizeof(lsi));
+	}
+	if (rusage_ptr != 0) {
+		k_memcpy((void *)(uintptr_t)rusage_ptr, &wru.wru_self,
+		    sizeof(wru.wru_self));
+	}
+	return 0;
+}
+
+int64_t
+handle_times(uint64_t buf_ptr)
+{
+	if (buf_ptr != 0) {
+		struct dfly_rusage ru_self, ru_child;
+		k_bzero(&ru_self, sizeof(ru_self));
+		k_bzero(&ru_child, sizeof(ru_child));
+		dfly_syscall2(DFLY_SYS_getrusage, 0 /* RUSAGE_SELF */,
+		    (uint64_t)(uintptr_t)&ru_self);
+		dfly_syscall2(DFLY_SYS_getrusage,
+		    (uint64_t)-1 /* RUSAGE_CHILDREN */,
+		    (uint64_t)(uintptr_t)&ru_child);
+		struct linux_tms tms;
+		tms.tms_utime = ru_self.ru_utime_sec * 100LL +
+		    ru_self.ru_utime_usec / 10000LL;
+		tms.tms_stime = ru_self.ru_stime_sec * 100LL +
+		    ru_self.ru_stime_usec / 10000LL;
+		tms.tms_cutime = ru_child.ru_utime_sec * 100LL +
+		    ru_child.ru_utime_usec / 10000LL;
+		tms.tms_cstime = ru_child.ru_stime_sec * 100LL +
+		    ru_child.ru_stime_usec / 10000LL;
+		k_memcpy((void *)(uintptr_t)buf_ptr, &tms, sizeof(tms));
+	}
+	struct linux_timespec ts;
+	k_bzero(&ts, sizeof(ts));
+	int64_t r = dfly_syscall2(DFLY_SYS_clock_gettime,
+	    DFLY_CLOCK_MONOTONIC, (uint64_t)(uintptr_t)&ts);
+	if (r < 0)
+		return bsd_neg_to_linux(r);
+	return ts.tv_sec * 100LL + ts.tv_nsec / 10000000LL;
+}
+
+static uint32_t g_personality = 0;
+
+int64_t
+handle_personality(uint64_t persona)
+{
+	if ((uint32_t)persona == 0xffffffffU)
+		return (int64_t)g_personality;
+	uint32_t old = g_personality;
+	g_personality = (uint32_t)persona;
+	return (int64_t)old;
+}
+
+int64_t
+handle_sched_setparam(uint64_t pid, uint64_t param_ptr)
+{
+	if ((int32_t)pid < 0 || param_ptr == 0)
+		return -L_EINVAL;
+	int32_t prio = *(const int32_t *)(uintptr_t)param_ptr;
+	return (prio == 0) ? 0 : -L_EINVAL;
+}
+
+int64_t
+handle_sched_setscheduler(uint64_t pid, uint64_t policy, uint64_t param_ptr)
+{
+	if ((int32_t)pid < 0 || param_ptr == 0)
+		return -L_EINVAL;
+	uint32_t pol = (uint32_t)policy & ~0x40000000U;
+	int32_t prio = *(const int32_t *)(uintptr_t)param_ptr;
+	switch (pol) {
+	case L_SCHED_OTHER:
+	case L_SCHED_BATCH:
+	case L_SCHED_IDLE:
+		return (prio == 0) ? 0 : -L_EINVAL;
+	case L_SCHED_FIFO:
+	case L_SCHED_RR:
+		if (prio < 1 || prio > 99)
+			return -L_EINVAL;
+		return -L_EPERM;
+	default:
+		return -L_EINVAL;
+	}
+}
+
+int64_t
+handle_sched_get_priority_max(uint64_t policy)
+{
+	switch ((uint32_t)policy) {
+	case L_SCHED_OTHER:
+	case L_SCHED_BATCH:
+	case L_SCHED_IDLE:
+		return 0;
+	case L_SCHED_FIFO:
+	case L_SCHED_RR:
+		return 99;
+	default:
+		return -L_EINVAL;
+	}
+}
+
+int64_t
+handle_sched_get_priority_min(uint64_t policy)
+{
+	switch ((uint32_t)policy) {
+	case L_SCHED_OTHER:
+	case L_SCHED_BATCH:
+	case L_SCHED_IDLE:
+		return 0;
+	case L_SCHED_FIFO:
+	case L_SCHED_RR:
+		return 1;
+	default:
+		return -L_EINVAL;
+	}
+}
+
+int64_t
+handle_sched_rr_get_interval(uint64_t pid, uint64_t tp_ptr)
+{
+	if (tp_ptr == 0)
+		return -L_EFAULT;
+	if ((int32_t)pid < 0)
+		return -L_EINVAL;
+	int64_t r = dfly_syscall2(DFLY_SYS_sched_rr_get_interval, pid, tp_ptr);
+	if (r == -1 /* EPERM from p31b_proc */ &&
+	    ((int32_t)pid == 0 ||
+	     (int64_t)(int32_t)pid == dfly_syscall0(DFLY_SYS_getpid))) {
+		struct linux_timespec ts;
+		ts.tv_sec = 0;
+		ts.tv_nsec = 100000000LL; /* 100 ms standard Linux RR quantum */
+		k_memcpy((void *)(uintptr_t)tp_ptr, &ts, sizeof(ts));
+		return 0;
+	}
+	return bsd_neg_to_linux(r);
+}

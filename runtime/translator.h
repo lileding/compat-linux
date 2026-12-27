@@ -99,9 +99,17 @@ int64_t handle_openat(uint64_t dfd, uint64_t path_ptr, uint64_t lflags,
     uint64_t mode);
 int64_t handle_statfs(uint64_t path_ptr, uint64_t buf_ptr);
 int64_t handle_fstatfs(uint64_t fd, uint64_t buf_ptr);
+int64_t handle_getdents(uint64_t fd, uint64_t buf_ptr, uint64_t count);
 int64_t handle_getdents64(uint64_t fd, uint64_t buf_ptr, uint64_t count);
+int64_t handle_utime(uint64_t path_ptr, uint64_t times_ptr);
+int64_t handle_utimes(uint64_t path_ptr, uint64_t tv_ptr);
+int64_t handle_futimesat(uint64_t dfd, uint64_t path_ptr, uint64_t tv_ptr);
 int64_t handle_utimensat(uint64_t dfd, uint64_t path_ptr, uint64_t ts_ptr,
     uint64_t lflags);
+int64_t handle_fchmodat2(uint64_t dfd, uint64_t path_ptr, uint64_t mode,
+    uint64_t lflags);
+int64_t handle_openat2(uint64_t dfd, uint64_t path_ptr, uint64_t how_ptr,
+    uint64_t size);
 int64_t handle_stat_common(uint64_t dfly_sys, uint64_t a1, uint64_t a2,
     uint64_t linux_buf, uint64_t a4, int has_4);
 int64_t handle_newfstatat(uint64_t dfd, uint64_t path_ptr, uint64_t buf_ptr,
@@ -119,6 +127,10 @@ int64_t handle_preadv(uint64_t fd, uint64_t iov_ptr, int64_t iovcnt,
     int64_t off);
 int64_t handle_pwritev(uint64_t fd, uint64_t iov_ptr, int64_t iovcnt,
     int64_t off);
+int64_t handle_preadv2(uint64_t fd, uint64_t iov_ptr, int64_t iovcnt,
+    int64_t off, uint64_t flags);
+int64_t handle_pwritev2(uint64_t fd, uint64_t iov_ptr, int64_t iovcnt,
+    int64_t off, uint64_t flags);
 
 /* tr_procfs.c */
 int64_t create_mem_tmpfile(const char *tag, uint64_t lflags);
@@ -167,6 +179,16 @@ int64_t handle_process_fork(struct sud_uframe *uf, uint64_t flags,
 int64_t handle_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr);
 int64_t handle_wait4(uint64_t pid, uint64_t status_ptr, uint64_t lopts,
     uint64_t rusage_ptr);
+int64_t handle_waitid(uint64_t idtype, uint64_t id, uint64_t infop_ptr,
+    uint64_t lopts, uint64_t rusage_ptr);
+int64_t handle_times(uint64_t buf_ptr);
+int64_t handle_personality(uint64_t persona);
+int64_t handle_sched_setparam(uint64_t pid, uint64_t param_ptr);
+int64_t handle_sched_setscheduler(uint64_t pid, uint64_t policy,
+    uint64_t param_ptr);
+int64_t handle_sched_get_priority_max(uint64_t policy);
+int64_t handle_sched_get_priority_min(uint64_t policy);
+int64_t handle_sched_rr_get_interval(uint64_t pid, uint64_t tp_ptr);
 int64_t handle_clone(struct sud_uframe *uf);
 int64_t handle_tgkill(int64_t tgid, int64_t tid, int lsig);
 int64_t handle_kill(int64_t pid, int lsig);
@@ -237,6 +259,15 @@ int64_t handle_msgsnd(uint64_t msqid, uint64_t msgp, uint64_t msgsz,
 int64_t handle_msgrcv(uint64_t msqid, uint64_t msgp, uint64_t msgsz,
     uint64_t msgtyp, uint64_t msgflg);
 int64_t handle_msgctl(uint64_t msqid, uint64_t cmd, uint64_t buf_ptr);
+int64_t handle_mq_open(uint64_t name_ptr, uint64_t lflags, uint64_t mode,
+    uint64_t attr_ptr);
+int64_t handle_mq_unlink(uint64_t name_ptr);
+int64_t handle_mq_timedsend(uint64_t mqd, uint64_t msg_ptr, uint64_t msg_len,
+    uint64_t msg_prio, uint64_t abs_timeout_ptr);
+int64_t handle_mq_timedreceive(uint64_t mqd, uint64_t msg_ptr, uint64_t msg_len,
+    uint64_t prio_ptr, uint64_t abs_timeout_ptr);
+int64_t handle_mq_notify(uint64_t mqd, uint64_t sevp_ptr);
+int64_t handle_mq_getsetattr(uint64_t mqd, uint64_t new_ptr, uint64_t old_ptr);
 int64_t handle_sigaltstack(struct sud_uframe *uf, uint64_t ss_ptr,
     uint64_t oss_ptr);
 int64_t handle_rt_sigreturn(struct sud_uframe *uf, int *skip_rax_write);

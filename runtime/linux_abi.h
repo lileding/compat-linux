@@ -103,6 +103,7 @@
 #define L_SYS_gettimeofday	96
 #define L_SYS_getrlimit		97
 #define L_SYS_getrusage		98
+#define L_SYS_times		100
 #define L_SYS_getuid		102
 #define L_SYS_setuid		105
 #define L_SYS_setgid		106
@@ -120,6 +121,8 @@
 #define L_SYS_setresgid		119
 #define L_SYS_getresgid		120
 #define L_SYS_getpgid		121
+#define L_SYS_setfsuid		122
+#define L_SYS_setfsgid		123
 #define L_SYS_getppid		110
 #define L_SYS_getpgrp		111
 #define L_SYS_getsid		124
@@ -127,15 +130,23 @@
 #define L_SYS_capset		126
 #define L_SYS_rt_sigpending	127
 #define L_SYS_rt_sigtimedwait	128
+#define L_SYS_rt_sigqueueinfo	129
 #define L_SYS_rt_sigsuspend	130
 #define L_SYS_sigaltstack	131
+#define L_SYS_utime		132
 #define L_SYS_mknod		133
+#define L_SYS_personality	135
 #define L_SYS_statfs		137
 #define L_SYS_fstatfs		138
 #define L_SYS_getpriority	140
 #define L_SYS_setpriority	141
+#define L_SYS_sched_setparam	142
 #define L_SYS_sched_getparam	143
+#define L_SYS_sched_setscheduler 144
 #define L_SYS_sched_getscheduler 145
+#define L_SYS_sched_get_priority_max 146
+#define L_SYS_sched_get_priority_min 147
+#define L_SYS_sched_rr_get_interval 148
 #define L_SYS_mlock		149
 #define L_SYS_munlock		150
 #define L_SYS_mlockall		151
@@ -148,6 +159,7 @@
 #define L_SYS_mount		165
 #define L_SYS_umount2		166
 #define L_SYS_gettid		186
+#define L_SYS_readahead		187
 #define L_SYS_tkill		200
 #define L_SYS_time		201
 #define L_SYS_futex		202
@@ -171,11 +183,19 @@
 #define L_SYS_epoll_wait	232
 #define L_SYS_epoll_ctl		233
 #define L_SYS_tgkill		234
+#define L_SYS_utimes		235
+#define L_SYS_mq_open		240
+#define L_SYS_mq_unlink		241
+#define L_SYS_mq_timedsend	242
+#define L_SYS_mq_timedreceive	243
+#define L_SYS_mq_notify		244
+#define L_SYS_mq_getsetattr	245
 #define L_SYS_waitid		247
 #define L_SYS_openat		257
 #define L_SYS_mkdirat		258
 #define L_SYS_mknodat		259
 #define L_SYS_fchownat		260
+#define L_SYS_futimesat		261
 #define L_SYS_newfstatat	262
 #define L_SYS_unlinkat		263
 #define L_SYS_renameat		264
@@ -210,6 +230,7 @@
 #define L_SYS_inotify_init1	294
 #define L_SYS_preadv		295
 #define L_SYS_pwritev		296
+#define L_SYS_rt_tgsigqueueinfo	297
 #define L_SYS_recvmmsg		299
 #define L_SYS_prlimit64		302
 #define L_SYS_sendmmsg		307
@@ -220,13 +241,48 @@
 #define L_SYS_memfd_create	319
 #define L_SYS_execveat		322
 #define L_SYS_membarrier	324
+#define L_SYS_mlock2		325
 #define L_SYS_copy_file_range	326
+#define L_SYS_preadv2		327
+#define L_SYS_pwritev2		328
 #define L_SYS_statx		332
 #define L_SYS_rseq		334
 #define L_SYS_close_range	436
 #define L_SYS_openat2		437
 #define L_SYS_faccessat2	439
 #define L_SYS_epoll_pwait2	441
+#define L_SYS_fchmodat2		452
+
+#define L_P_ALL			0
+#define L_P_PID			1
+#define L_P_PGID		2
+#define L_WSTOPPED		2
+#define L_WEXITED		4
+#define L_WNOWAIT		0x01000000U
+
+#define L_MLOCK_ONFAULT		1
+#define L_RWF_HIPRI		0x1U
+#define L_RWF_DSYNC		0x2U
+#define L_RWF_SYNC		0x4U
+#define L_RWF_NOWAIT		0x8U
+#define L_RWF_APPEND		0x10U
+
+#define L_RESOLVE_NO_XDEV	0x01ULL
+#define L_RESOLVE_NO_MAGICLINKS	0x02ULL
+#define L_RESOLVE_NO_SYMLINKS	0x04ULL
+#define L_RESOLVE_BENEATH	0x08ULL
+#define L_RESOLVE_IN_ROOT	0x10ULL
+#define L_RESOLVE_CACHED	0x20ULL
+
+#define L_SCHED_OTHER		0
+#define L_SCHED_FIFO		1
+#define L_SCHED_RR		2
+#define L_SCHED_BATCH		3
+#define L_SCHED_IDLE		5
+
+#define L_SIGEV_SIGNAL		0
+#define L_SIGEV_NONE		1
+#define L_SIGEV_THREAD		2
 
 #define L_MCL_CURRENT		1
 #define L_MCL_FUTURE		2
@@ -598,6 +654,7 @@ struct dfly_fiodname_args {
 #define L_ESRCH			3
 #define L_EINTR			4
 #define L_EIO			5
+#define L_E2BIG			7
 #define L_EBADF			9
 #define L_EAGAIN		11
 #define L_ENOMEM		12
@@ -868,6 +925,42 @@ struct linux_itimerspec {
 	struct linux_timespec	it_interval;
 	struct linux_timespec	it_value;
 };
+
+struct linux_open_how {
+	uint64_t	flags;
+	uint64_t	mode;
+	uint64_t	resolve;
+};
+_Static_assert(sizeof(struct linux_open_how) == 24, "linux_open_how size");
+
+struct linux_utimbuf {
+	int64_t		actime;
+	int64_t		modtime;
+};
+_Static_assert(sizeof(struct linux_utimbuf) == 16, "linux_utimbuf size");
+
+struct linux_timeval {
+	int64_t		tv_sec;
+	int64_t		tv_usec;
+};
+_Static_assert(sizeof(struct linux_timeval) == 16, "linux_timeval size");
+
+struct linux_tms {
+	int64_t		tms_utime;
+	int64_t		tms_stime;
+	int64_t		tms_cutime;
+	int64_t		tms_cstime;
+};
+_Static_assert(sizeof(struct linux_tms) == 32, "linux_tms size");
+
+struct linux_mq_attr {
+	int64_t		mq_flags;
+	int64_t		mq_maxmsg;
+	int64_t		mq_msgsize;
+	int64_t		mq_curmsgs;
+	int64_t		pad[4];
+};
+_Static_assert(sizeof(struct linux_mq_attr) == 64, "linux_mq_attr size");
 
 struct linux_inotify_event {
 	int32_t		wd;

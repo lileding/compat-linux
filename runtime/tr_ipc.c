@@ -311,3 +311,140 @@ handle_msgctl(uint64_t msqid, uint64_t cmd, uint64_t buf_ptr)
 		return -L_EINVAL;
 	}
 }
+
+/* POSIX message queues */
+static void
+linux_mq_attr_to_dfly(const struct linux_mq_attr *la,
+    struct dfly_mq_attr *da)
+{
+	k_bzero(da, sizeof(*da));
+	da->mq_flags = (la->mq_flags & L_O_NONBLOCK) ? DFLY_O_NONBLOCK : 0;
+	da->mq_maxmsg = la->mq_maxmsg;
+	da->mq_msgsize = la->mq_msgsize;
+	da->mq_curmsgs = la->mq_curmsgs;
+}
+
+static void
+dfly_mq_attr_to_linux(const struct dfly_mq_attr *da,
+    struct linux_mq_attr *la)
+{
+	k_bzero(la, sizeof(*la));
+	la->mq_flags = (da->mq_flags & DFLY_O_NONBLOCK) ? L_O_NONBLOCK : 0;
+	la->mq_maxmsg = da->mq_maxmsg;
+	la->mq_msgsize = da->mq_msgsize;
+	la->mq_curmsgs = da->mq_curmsgs;
+}
+
+int64_t
+handle_mq_open(uint64_t name_ptr, uint64_t lflags, uint64_t mode,
+    uint64_t attr_ptr)
+{
+	if (name_ptr == 0)
+		return -L_EFAULT;
+	uint64_t dflags = linux_oflags_to_dfly(lflags);
+	struct dfly_mq_attr dattr;
+	uint64_t dattr_ptr = 0;
+	if ((lflags & L_O_CREAT) && attr_ptr != 0) {
+		struct linux_mq_attr lattr;
+		k_memcpy(&lattr, (const void *)(uintptr_t)attr_ptr,
+		    sizeof(lattr));
+		linux_mq_attr_to_dfly(&lattr, &dattr);
+		dattr_ptr = (uint64_t)(uintptr_t)&dattr;
+	}
+	int64_t r = dfly_syscall4(DFLY_SYS_mq_open, name_ptr, dflags, mode,
+	    dattr_ptr);
+	if (r >= 0) {
+		dfly_syscall3(DFLY_SYS_fcntl, (uint64_t)r, DFLY_F_SETFD,
+		    DFLY_FD_CLOEXEC);
+	}
+	return bsd_neg_to_linux(r);
+}
+
+int64_t
+handle_mq_unlink(uint64_t name_ptr)
+{
+	if (name_ptr == 0)
+		return -L_EFAULT;
+	return bsd_neg_to_linux(dfly_syscall1(DFLY_SYS_mq_unlink, name_ptr));
+}
+
+int64_t
+handle_mq_timedsend(uint64_t mqd, uint64_t msg_ptr, uint64_t msg_len,
+    uint64_t msg_prio, uint64_t abs_timeout_ptr)
+{
+	return bsd_neg_to_linux(dfly_syscall5(DFLY_SYS_mq_timedsend,
+	    mqd, msg_ptr, msg_len, msg_prio, abs_timeout_ptr));
+}
+
+int64_t
+handle_mq_timedreceive(uint64_t mqd, uint64_t msg_ptr, uint64_t msg_len,
+    uint64_t prio_ptr, uint64_t abs_timeout_ptr)
+{
+	return bsd_neg_to_linux(dfly_syscall5(DFLY_SYS_mq_timedreceive,
+	    mqd, msg_ptr, msg_len, prio_ptr, abs_timeout_ptr));
+}
+
+int64_t
+handle_mq_notify(uint64_t mqd, uint64_t sevp_ptr)
+{
+	if (sevp_ptr == 0)
+		return bsd_neg_to_linux(dfly_syscall2(DFLY_SYS_mq_notify,
+		    mqd, 0));
+	uint64_t sigev_val = 0;
+	int32_t signo = 0;
+	int32_t notify = 0;
+	k_memcpy(&sigev_val, (const void *)(uintptr_t)(sevp_ptr + 0), 8);
+	k_memcpy(&signo, (const void *)(uintptr_t)(sevp_ptr + 8), 4);
+	k_memcpy(&notify, (const void *)(uintptr_t)(sevp_ptr + 12), 4);
+	struct dfly_sigevent dsev;
+	k_bzero(&dsev, sizeof(dsev));
+	if (notify == L_SIGEV_NONE) {
+		dsev.sigev_notify = DFLY_SIGEV_NONE;
+	} else if (notify == L_SIGEV_SIGNAL) {
+		int dsig = linux_sig_to_dfly(signo);
+		if (dsig <= 0)
+			return -L_EINVAL;
+		dsev.sigev_notify = DFLY_SIGEV_SIGNAL;
+		dsev.u.signo = dsig;
+		dsev.sigev_value = sigev_val;
+	} else {
+		return -L_EOPNOTSUPP;
+	}
+	return bsd_neg_to_linux(dfly_syscall2(DFLY_SYS_mq_notify, mqd,
+	    (uint64_t)(uintptr_t)&dsev));
+}
+
+int64_t
+handle_mq_getsetattr(uint64_t mqd, uint64_t new_ptr, uint64_t old_ptr)
+{
+	struct dfly_mq_attr dattr;
+	if (new_ptr == 0) {
+		int64_t r = dfly_syscall2(DFLY_SYS_mq_getattr, mqd,
+		    (uint64_t)(uintptr_t)&dattr);
+		if (r < 0)
+			return bsd_neg_to_linux(r);
+		if (old_ptr != 0) {
+			struct linux_mq_attr lattr;
+			dfly_mq_attr_to_linux(&dattr, &lattr);
+			k_memcpy((void *)(uintptr_t)old_ptr, &lattr,
+			    sizeof(lattr));
+		}
+		return 0;
+	}
+	struct linux_mq_attr nlattr;
+	struct dfly_mq_attr ndattr, odattr;
+	k_memcpy(&nlattr, (const void *)(uintptr_t)new_ptr, sizeof(nlattr));
+	linux_mq_attr_to_dfly(&nlattr, &ndattr);
+	k_bzero(&odattr, sizeof(odattr));
+	int64_t r = dfly_syscall3(DFLY_SYS_mq_setattr, mqd,
+	    (uint64_t)(uintptr_t)&ndattr,
+	    (old_ptr != 0) ? (uint64_t)(uintptr_t)&odattr : 0);
+	if (r < 0)
+		return bsd_neg_to_linux(r);
+	if (old_ptr != 0) {
+		struct linux_mq_attr olattr;
+		dfly_mq_attr_to_linux(&odattr, &olattr);
+		k_memcpy((void *)(uintptr_t)old_ptr, &olattr, sizeof(olattr));
+	}
+	return 0;
+}

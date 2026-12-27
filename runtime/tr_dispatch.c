@@ -671,6 +671,91 @@ sud_handle_syscall(struct sud_uframe *uf)
 		ret = bsd_neg_to_linux(
 		    dfly_syscall2(DFLY_SYS_getrusage, uf->rdi, uf->rsi));
 		break;
+	case L_SYS_times:
+		ret = handle_times(uf->rdi);
+		break;
+	case L_SYS_setfsuid:
+		ret = g_fake_root ? (int64_t)g_fake_euid :
+		    dfly_syscall0(DFLY_SYS_geteuid);
+		break;
+	case L_SYS_setfsgid:
+		ret = g_fake_root ? (int64_t)g_fake_egid :
+		    dfly_syscall0(DFLY_SYS_getegid);
+		break;
+	case L_SYS_rt_sigqueueinfo:
+		if (uf->rdx == 0)
+			ret = -L_EFAULT;
+		else
+			ret = handle_kill((int64_t)(int32_t)uf->rdi,
+			    (int)uf->rsi);
+		break;
+	case L_SYS_utime:
+		ret = handle_utime(uf->rdi, uf->rsi);
+		break;
+	case L_SYS_personality:
+		ret = handle_personality(uf->rdi);
+		break;
+	case L_SYS_sched_setparam:
+		ret = handle_sched_setparam(uf->rdi, uf->rsi);
+		break;
+	case L_SYS_sched_setscheduler:
+		ret = handle_sched_setscheduler(uf->rdi, uf->rsi, uf->rdx);
+		break;
+	case L_SYS_sched_get_priority_max:
+		ret = handle_sched_get_priority_max(uf->rdi);
+		break;
+	case L_SYS_sched_get_priority_min:
+		ret = handle_sched_get_priority_min(uf->rdi);
+		break;
+	case L_SYS_sched_rr_get_interval:
+		ret = handle_sched_rr_get_interval(uf->rdi, uf->rsi);
+		break;
+	case L_SYS_readahead:
+		if (dfly_syscall3(DFLY_SYS_fcntl, uf->rdi, DFLY_F_GETFL, 0) < 0)
+			ret = -L_EBADF;
+		else
+			ret = 0;
+		break;
+	case L_SYS_utimes:
+		ret = handle_utimes(uf->rdi, uf->rsi);
+		break;
+	case L_SYS_futimesat:
+		ret = handle_futimesat(uf->rdi, uf->rsi, uf->rdx);
+		break;
+	case L_SYS_rt_tgsigqueueinfo:
+		if (uf->r10 == 0)
+			ret = -L_EFAULT;
+		else
+			ret = handle_tgkill((int64_t)(int32_t)uf->rdi,
+			    (int64_t)(int32_t)uf->rsi, (int)uf->rdx);
+		break;
+	case L_SYS_mlock2:
+		if ((uf->rdx & ~(uint64_t)L_MLOCK_ONFAULT) != 0)
+			ret = -L_EINVAL;
+		else
+			ret = bsd_neg_to_linux(dfly_syscall2(DFLY_SYS_mlock,
+			    uf->rdi, uf->rsi));
+		break;
+	case L_SYS_mq_open:
+		ret = handle_mq_open(uf->rdi, uf->rsi, uf->rdx, uf->r10);
+		break;
+	case L_SYS_mq_unlink:
+		ret = handle_mq_unlink(uf->rdi);
+		break;
+	case L_SYS_mq_timedsend:
+		ret = handle_mq_timedsend(uf->rdi, uf->rsi, uf->rdx, uf->r10,
+		    uf->r8);
+		break;
+	case L_SYS_mq_timedreceive:
+		ret = handle_mq_timedreceive(uf->rdi, uf->rsi, uf->rdx,
+		    uf->r10, uf->r8);
+		break;
+	case L_SYS_mq_notify:
+		ret = handle_mq_notify(uf->rdi, uf->rsi);
+		break;
+	case L_SYS_mq_getsetattr:
+		ret = handle_mq_getsetattr(uf->rdi, uf->rsi, uf->rdx);
+		break;
 	case L_SYS_getrlimit: {
 		uint64_t dres = 0;
 		if (linux_rlimit_to_dfly(uf->rdi, &dres) < 0)
@@ -1093,6 +1178,9 @@ sud_handle_syscall(struct sud_uframe *uf)
 		else
 			ret = bsd_neg_to_linux(dfly_syscall0(DFLY_SYS_kqueue));
 		break;
+	case L_SYS_getdents:
+		ret = handle_getdents(uf->rdi, uf->rsi, uf->rdx);
+		break;
 	case L_SYS_getdents64:
 		ret = handle_getdents64(uf->rdi, uf->rsi, uf->rdx);
 		break;
@@ -1149,7 +1237,8 @@ sud_handle_syscall(struct sud_uframe *uf)
 		ret = handle_epoll_ctl(uf->rdi, uf->rsi, uf->rdx, uf->r10);
 		break;
 	case L_SYS_waitid:
-		ret = -L_ENOSYS;
+		ret = handle_waitid(uf->rdi, uf->rsi, uf->rdx, uf->r10,
+		    uf->r8);
 		break;
 	case L_SYS_tgkill:
 		ret = handle_tgkill((int64_t)(int32_t)uf->rdi,
@@ -1324,37 +1413,12 @@ sud_handle_syscall(struct sud_uframe *uf)
 	case L_SYS_readlinkat:
 		ret = handle_readlinkat(uf->rdi, uf->rsi, uf->rdx, uf->r10);
 		break;
-	case L_SYS_fchmodat: {
-		uint64_t dflags = 0;
-		int nofollow = (uf->r10 & L_AT_SYMLINK_NOFOLLOW) ? 1 : 0;
-		if (nofollow)
-			dflags |= DFLY_AT_SYMLINK_NOFOLLOW;
-		const char *cp = (const char *)(uintptr_t)uf->rsi;
-		char rbuf[512];
-		uint64_t ddfd = trans_dirfd((int64_t)uf->rdi);
-		int rabs = 0;
-		int rerr = resolve_guest_path((int64_t)uf->rdi, cp, rbuf,
-		    sizeof(rbuf), RGP_WRITE | (nofollow ? RGP_NOFOLLOW : 0),
-		    &cp, &rabs);
-		if (rerr < 0) {
-			ret = rerr;
-			break;
-		}
-		if (rabs)
-			ddfd = DFLY_AT_FDCWD;
-		int64_t r = dfly_syscall4(DFLY_SYS_fchmodat,
-		    ddfd, (uint64_t)(uintptr_t)cp, uf->rdx, dflags);
-		if (g_fake_root && r == -1 /* EPERM */ && (uf->rdx & 06000)) {
-			r = dfly_syscall4(DFLY_SYS_fchmodat,
-			    ddfd, (uint64_t)(uintptr_t)cp,
-			    uf->rdx & ~06000ULL, dflags);
-		}
-		if (nofollow && (r == -31 /* EMLINK */ || r == -79 /* EFTYPE */))
-			ret = -L_EOPNOTSUPP;
-		else
-			ret = bsd_neg_to_linux(r);
+	case L_SYS_fchmodat:
+		ret = handle_fchmodat2(uf->rdi, uf->rsi, uf->rdx, 0);
 		break;
-	}
+	case L_SYS_fchmodat2:
+		ret = handle_fchmodat2(uf->rdi, uf->rsi, uf->rdx, uf->r10);
+		break;
 	case L_SYS_faccessat:
 	case L_SYS_faccessat2: {
 		uint64_t dflags = 0;
@@ -1572,6 +1636,17 @@ sud_handle_syscall(struct sud_uframe *uf)
 		ret = handle_pwritev(uf->rdi, uf->rsi, (int64_t)uf->rdx,
 		    (int64_t)uf->r10);
 		break;
+	case L_SYS_preadv2:
+		ret = handle_preadv2(uf->rdi, uf->rsi, (int64_t)uf->rdx,
+		    (int64_t)uf->r10, uf->r9);
+		break;
+	case L_SYS_pwritev2:
+		ret = handle_pwritev2(uf->rdi, uf->rsi, (int64_t)uf->rdx,
+		    (int64_t)uf->r10, uf->r9);
+		break;
+	case L_SYS_openat2:
+		ret = handle_openat2(uf->rdi, uf->rsi, uf->rdx, uf->r10);
+		break;
 	case L_SYS_memfd_create:
 		ret = handle_memfd_create(uf->rdi, uf->rsi);
 		break;
@@ -1631,25 +1706,149 @@ sud_handle_syscall(struct sud_uframe *uf)
 	case L_SYS_statx:
 		ret = handle_statx(uf->rdi, uf->rsi, uf->rdx, uf->r10, uf->r8);
 		break;
-	case L_SYS_rseq:
-		ret = -L_ENOSYS;
-		break;
-	case L_SYS_openat2:
-	case 27: /* mincore */
-	case 434: /* pidfd_open: Go os/exec falls back cleanly on ENOSYS */
-	case 435: /* clone3: glibc falls back cleanly to clone(56) */
-		ret = -L_ENOSYS;
-		break;
 	case 99: /* sysinfo */
 		ret = handle_sysinfo(uf->rdi);
 		break;
 	case 188: case 189: case 190: case 191:
 	case 192: case 193: case 194: case 195:
 	case 196: case 197: case 198: case 199: /* xattr family */
+	case 463: case 464: case 465: case 466: /* *xattrat (6.13+) */
 		ret = -L_EOPNOTSUPP;
 		break;
 	case 221: /* fadvise64 */
 		ret = 0;
+		break;
+	/*
+	 * Linux 6.18 LTS privileged kernel/admin/hardware syscalls:
+	 * explicitly denied with -EPERM (mount/umount2 handled above).
+	 */
+	case 103: /* syslog */
+	case 153: /* vhangup */
+	case 155: /* pivot_root */
+	case 159: /* adjtimex */
+	case 163: /* acct */
+	case 164: /* settimeofday */
+	case 167: /* swapon */
+	case 168: /* swapoff */
+	case 169: /* reboot */
+	case 170: /* sethostname */
+	case 171: /* setdomainname */
+	case 172: /* iopl */
+	case 173: /* ioperm */
+	case 175: /* init_module */
+	case 176: /* delete_module */
+	case 179: /* quotactl */
+	case 227: /* clock_settime */
+	case 246: /* kexec_load */
+	case 298: /* perf_event_open */
+	case 305: /* clock_adjtime */
+	case 313: /* finit_module */
+	case 320: /* kexec_file_load */
+	case 443: /* quotactl_fd */
+		ret = -L_EPERM;
+		break;
+	/*
+	 * Linux 6.18 LTS optional subsystems with safe userland fallbacks
+	 * and obsolete historical syscalls: explicitly return -ENOSYS silently
+	 * while leaving unknown/future numbers to log UNIMPLEMENTED.
+	 */
+	case 27:  /* mincore */
+	case 101: /* ptrace */
+	case 134: /* uselib */
+	case 136: /* ustat */
+	case 139: /* sysfs */
+	case 154: /* modify_ldt */
+	case 156: /* _sysctl */
+	case 174: /* create_module */
+	case 177: /* get_kernel_syms */
+	case 178: /* query_module */
+	case 180: /* nfsservctl */
+	case 181: /* getpmsg */
+	case 182: /* putpmsg */
+	case 183: /* afs_syscall */
+	case 184: /* tuxcall */
+	case 185: /* security */
+	case 205: /* set_thread_area */
+	case 206: /* io_setup */
+	case 207: /* io_destroy */
+	case 208: /* io_getevents */
+	case 209: /* io_submit */
+	case 210: /* io_cancel */
+	case 211: /* get_thread_area */
+	case 212: /* lookup_dcookie */
+	case 214: /* epoll_ctl_old */
+	case 215: /* epoll_wait_old */
+	case 216: /* remap_file_pages */
+	case 219: /* restart_syscall */
+	case 236: /* vserver */
+	case 237: /* mbind */
+	case 238: /* set_mempolicy */
+	case 239: /* get_mempolicy */
+	case 248: /* add_key */
+	case 249: /* request_key */
+	case 250: /* keyctl */
+	case 251: /* ioprio_set */
+	case 252: /* ioprio_get */
+	case 256: /* migrate_pages */
+	case 272: /* unshare */
+	case 276: /* tee */
+	case 278: /* vmsplice */
+	case 279: /* move_pages */
+	case 300: /* fanotify_init */
+	case 301: /* fanotify_mark */
+	case 303: /* name_to_handle_at */
+	case 304: /* open_by_handle_at */
+	case 308: /* setns */
+	case 310: /* process_vm_readv */
+	case 311: /* process_vm_writev */
+	case 312: /* kcmp */
+	case 314: /* sched_setattr */
+	case 315: /* sched_getattr */
+	case 317: /* seccomp */
+	case 321: /* bpf */
+	case 323: /* userfaultfd */
+	case 329: /* pkey_mprotect */
+	case 330: /* pkey_alloc */
+	case 331: /* pkey_free */
+	case 333: /* io_pgetevents */
+	case L_SYS_rseq: /* 334: rseq */
+	case 424: /* pidfd_send_signal */
+	case 425: /* io_uring_setup */
+	case 426: /* io_uring_enter */
+	case 427: /* io_uring_register */
+	case 428: /* open_tree */
+	case 429: /* move_mount */
+	case 430: /* fsopen */
+	case 431: /* fsconfig */
+	case 432: /* fsmount */
+	case 433: /* fspick */
+	case 434: /* pidfd_open: Go os/exec falls back cleanly on ENOSYS */
+	case 435: /* clone3: glibc falls back cleanly to clone(56) */
+	case 438: /* pidfd_getfd */
+	case 440: /* process_madvise */
+	case 442: /* mount_setattr */
+	case 444: /* landlock_create_ruleset */
+	case 445: /* landlock_add_rule */
+	case 446: /* landlock_restrict_self */
+	case 447: /* memfd_secret */
+	case 448: /* process_mrelease */
+	case 449: /* futex_waitv */
+	case 450: /* set_mempolicy_home_node */
+	case 451: /* cachestat */
+	case 453: /* map_shadow_stack */
+	case 454: /* futex_wake */
+	case 455: /* futex_wait */
+	case 456: /* futex_requeue */
+	case 457: /* statmount */
+	case 458: /* listmount */
+	case 459: /* lsm_get_self_attr */
+	case 460: /* lsm_set_self_attr */
+	case 461: /* lsm_list_modules */
+	case 462: /* mseal */
+	case 467: /* open_tree_attr */
+	case 468: /* file_getattr */
+	case 469: /* file_setattr */
+		ret = -L_ENOSYS;
 		break;
 	default:
 		unimpl = 1;

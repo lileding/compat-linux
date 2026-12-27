@@ -320,7 +320,7 @@ handle_uname(uint64_t buf_ptr)
 	k_bzero(u, sizeof(*u));
 	k_strlcpy(u->sysname, "Linux", sizeof(u->sysname));
 	k_strlcpy(u->nodename, "compat-linux", sizeof(u->nodename));
-	k_strlcpy(u->release, "6.6.0-compat-linux", sizeof(u->release));
+	k_strlcpy(u->release, "6.18.0-compat-linux", sizeof(u->release));
 	k_strlcpy(u->version, "#1 SMP DragonFly-Compat", sizeof(u->version));
 	k_strlcpy(u->machine, "x86_64", sizeof(u->machine));
 	k_strlcpy(u->domainname, "(none)", sizeof(u->domainname));

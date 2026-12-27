@@ -6,9 +6,11 @@ Userspace Linux x86_64 ABI compatibility runtime for DragonFly BSD, built on top
 
 - **Kernel (`sud.ko`)**: Lives in the DragonFly BSD kernel tree (`sys/dev/misc/sud`, `sys/sys/sud.h`). Exposes `/dev/sud` to redirect syscalls originating outside the translator's RIP range back to a userspace trampoline without putting Linux ABI logic in the kernel.
 - **Userspace (`compat-linux`, this repository)**:
-  - `runtime/compat_linux.c`: Static ELF64 loader (linked at `0x40000000`), `PT_INTERP` / `auxv` setup, and `/dev/sud` configuration.
+  - Targets the **Linux 6.18 LTS (x86_64)** ABI (`uname -r`: `6.18.0-compat-linux`), aligned with DragonFly BSD's Linux 6.18 DRM port. See [docs/SYSCALLS-6.18.md](docs/SYSCALLS-6.18.md) for the complete classification of all 381 syscalls.
+  - `runtime/compat_linux.c`: Static ELF64 loader (linked at `0x40000000`), `PT_INTERP` / `auxv` / vDSO setup, and `/dev/sud` configuration.
   - `runtime/trampoline.S`: Host `%gs`-based reentrancy selector and register frame trampoline.
-  - `runtime/translator.c` + `runtime/dfly_syscall.h`: Freestanding Linux x86_64 → DragonFly BSD syscall translator, `/compat/linux` path overlay, `/proc/self/*` emulation, `epoll`/`eventfd`/`timerfd`/`signalfd`/`inotify`, signal delivery, and transparent `execve` passthrough for native DragonFly binaries.
+  - `runtime/vdso.{c,lds,ver}` + `runtime/vdso_blob.S`: Userspace Linux x86_64 vDSO (`AT_SYSINFO_EHDR`) backed by `/dev/kpmap`.
+  - `runtime/tr_*.c` (`tr_util`, `tr_fs`, `tr_procfs`, `tr_fd`, `tr_proc`, `tr_net`, `tr_sig`, `tr_ipc`, `tr_dispatch`) + `runtime/dfly_syscall.h` + `runtime/linux_abi.h`: Freestanding Linux x86_64 → DragonFly BSD syscall translator covering filesystem, `/proc`/`/sys` emulation, `epoll`/`eventfd`/`timerfd`/`signalfd`/`inotify`, networking/`AF_NETLINK`, System V IPC & POSIX message queues, signals, and transparent `execve` passthrough for native DragonFly binaries.
 - **Linux Rootfs (`/compat/linux`)**: Minimal Debian bookworm runtime bootstrapped by `scripts/bootstrap_debian.py`.
 
 ## Build & Install
@@ -25,12 +27,15 @@ doas make install
 Make sure the `sud` kernel module is loaded (`doas kldload sud`). With the Linux rootfs installed at `/compat/linux`, **no environment variables are required**:
 
 ```sh
-compat-linux [-r <sysroot>] [-t] [-h] [--] <linux-elf64-binary> [args...]
+compat-linux [-r <sysroot> | -C <chroot>] [-F] [-a <argv0>] [-t] [-h] [--] <linux-elf64-binary> [args...]
 ```
 
 Options (CLI flags take precedence over optional environment variables and are inherited across `execve`):
 
 - `-r, --root <dir>`: Linux sysroot overlay directory (default: `/compat/linux`, env fallback: `COMPAT_LINUX_ROOT`)
+- `-C, --chroot <dir>`: Virtual chroot rooted at `<dir>` (with `/proc`, `/sys`, and `/dev` passthrough)
+- `-F, --fake-root`: Rootless fake-root identity emulation (virtual uid/gid/groups and `chown`/`mknod` tolerance)
+- `-a, --argv0 <name>`: Override guest `argv[0]`
 - `-t, --trace`: Enable syscall trace logging to stderr (env fallback: `COMPAT_LINUX_TRACE`)
 - `-h, --help`: Show usage and exit
 - `--`: Stop option parsing before the guest binary

@@ -164,6 +164,62 @@
 #define DFLY_SYS_munlockall	325
 #define DFLY_SYS_lwp_setaffinity 544
 #define DFLY_SYS_closefrom	474
+#define DFLY_SYS_utimes		138
+#define DFLY_SYS_sched_rr_get_interval 334
+#define DFLY_SYS_mq_open	510
+#define DFLY_SYS_mq_unlink	512
+#define DFLY_SYS_mq_getattr	513
+#define DFLY_SYS_mq_setattr	514
+#define DFLY_SYS_mq_notify	515
+#define DFLY_SYS_mq_timedsend	518
+#define DFLY_SYS_mq_timedreceive 519
+#define DFLY_SYS_wait6		548
+
+#define DFLY_P_PID		0
+#define DFLY_P_PGID		2
+#define DFLY_P_ALL		7
+#define DFLY_WSTOPPED		2
+#define DFLY_WNOWAIT		8
+#define DFLY_WEXITED		0x10
+
+struct dfly_rusage {
+	int64_t		ru_utime_sec;
+	int64_t		ru_utime_usec;
+	int64_t		ru_stime_sec;
+	int64_t		ru_stime_usec;
+	int64_t		ru_rest[14];
+};
+_Static_assert(sizeof(struct dfly_rusage) == 144, "dfly_rusage size");
+
+struct dfly_wrusage {
+	struct dfly_rusage wru_self;
+	struct dfly_rusage wru_children;
+};
+_Static_assert(sizeof(struct dfly_wrusage) == 288, "dfly_wrusage size");
+
+struct dfly_mq_attr {
+	int64_t		mq_flags;
+	int64_t		mq_maxmsg;
+	int64_t		mq_msgsize;
+	int64_t		mq_curmsgs;
+};
+_Static_assert(sizeof(struct dfly_mq_attr) == 32, "dfly_mq_attr size");
+
+#define DFLY_SIGEV_NONE		0
+#define DFLY_SIGEV_SIGNAL	1
+#define DFLY_SIGEV_THREAD	2
+
+struct dfly_sigevent {
+	int32_t		sigev_notify;
+	int32_t		pad0;
+	union {
+		int32_t	signo;
+		void	*attr;
+	} u;
+	uint64_t	sigev_value;
+	void		*sigev_func;
+};
+_Static_assert(sizeof(struct dfly_sigevent) == 32, "dfly_sigevent size");
 
 #define DFLY_IPC_RMID		0
 #define DFLY_IPC_SET		1
