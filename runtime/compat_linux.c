@@ -835,9 +835,9 @@ main(int argc, char **argv, char **envp)
 	}
 
 	uint32_t ver = 0;
-	if (ioctl(sud_fd, SUD_IOC_GET_VERSION, &ver) != 0 || ver != SUD_VERSION) {
-		fprintf(stderr, "SUD version mismatch: got %u expected %u\n",
-		    ver, SUD_VERSION);
+	if (ioctl(sud_fd, SUD_IOC_GET_VERSION, &ver) != 0 || ver < 1) {
+		fprintf(stderr, "SUD version mismatch: got %u expected >= 1\n",
+		    ver);
 		return 1;
 	}
 

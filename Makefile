@@ -68,7 +68,7 @@ tests: $(ROOT)/build/test_sud $(ROOT)/build/linux_hello $(ROOT)/build/linux_fs_t
 
 $(ROOT)/build/test_sud: $(ROOT)/tests/test_sud.c $(ROOT)/runtime/dfly_syscall.h $(SUD_DEP)
 	mkdir -p $(ROOT)/build
-	$(CC) $(CFLAGS) $(ROOT)/tests/test_sud.c -o $@
+	$(CC) $(CFLAGS) -pthread $(ROOT)/tests/test_sud.c -o $@
 
 $(ROOT)/build/linux_hello: $(ROOT)/tests/linux_hello.S
 	mkdir -p $(ROOT)/build

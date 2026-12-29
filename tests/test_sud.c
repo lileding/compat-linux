@@ -1,5 +1,8 @@
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -7,6 +10,8 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/sud.h>
+#include <sys/wait.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #include "../runtime/dfly_syscall.h"
@@ -59,6 +64,271 @@ __asm__(
 
 extern void test_trampoline(void);
 
+static __thread volatile uint8_t *t_sel_ptr = NULL;
+static __thread volatile int t_sigsys_count = 0;
+static __thread volatile int t_last_si_code = 0;
+static __thread volatile uint64_t t_last_si_addr = 0;
+static __thread volatile uint64_t t_last_rax = 0;
+static __thread volatile uint64_t t_last_r10 = 0;
+static __thread volatile uint64_t t_last_rdx = 0;
+static __thread volatile uint64_t t_last_r8 = 0;
+static __thread volatile uint64_t t_last_r9 = 0;
+static __thread volatile uint64_t t_last_rcx = 0;
+static __thread volatile int t_handler_pid = 0;
+
+static void
+wine_sigsys_handler(int sig, siginfo_t *si, void *uap)
+{
+	ucontext_t *uc = (ucontext_t *)uap;
+	volatile uint8_t *sel = t_sel_ptr;
+
+	assert(sig == SIGSYS);
+	if (sel != NULL)
+		*sel = SUD_SELECTOR_ALLOW;
+
+	t_sigsys_count++;
+	t_last_si_code = si->si_code;
+	t_last_si_addr = (uint64_t)(uintptr_t)si->si_addr;
+	t_last_rax = (uint64_t)uc->uc_mcontext.mc_rax;
+	t_last_r10 = (uint64_t)uc->uc_mcontext.mc_r10;
+	t_last_rdx = (uint64_t)uc->uc_mcontext.mc_rdx;
+	t_last_r8  = (uint64_t)uc->uc_mcontext.mc_r8;
+	t_last_r9  = (uint64_t)uc->uc_mcontext.mc_r9;
+	t_last_rcx = (uint64_t)uc->uc_mcontext.mc_rcx;
+
+	/* Verify native DragonFly syscalls work inside SIGSYS handler */
+	t_handler_pid = (int)getpid();
+	uc->uc_mcontext.mc_rax = 0xCAFEBABEULL;
+
+	if (sel != NULL)
+		*sel = SUD_SELECTOR_BLOCK;
+}
+
+static uint64_t
+call_stub_b_with_xmm(uint64_t (*fn)(void), uint64_t in_lo, uint64_t in_hi,
+    uint64_t *out_lo, uint64_t *out_hi)
+{
+	uint64_t ret;
+	uint64_t xmm_in[2] = { in_lo, in_hi };
+	uint64_t xmm_out[2] = { 0, 0 };
+
+	__asm__ __volatile__(
+	    "movdqu (%1), %%xmm0\n\t"
+	    "callq *%2\n\t"
+	    "movdqu %%xmm0, (%3)\n\t"
+	    : "=a"(ret)
+	    : "r"(xmm_in), "r"(fn), "r"(xmm_out)
+	    : "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11",
+	      "xmm0", "memory");
+	*out_lo = xmm_out[0];
+	*out_hi = xmm_out[1];
+	return ret;
+}
+
+struct v2_thread_arg {
+	int		fd;
+	uint64_t	(*stub_a)(void);
+	uint64_t	(*stub_b)(void);
+	uint64_t	stub_a_page;
+	int		enable_sud;
+	int		expected_pid;
+	uint64_t	result;
+	int		sigsys_seen;
+};
+
+static void *
+v2_worker(void *arg)
+{
+	struct v2_thread_arg *a = (struct v2_thread_arg *)arg;
+	volatile uint8_t sel = SUD_SELECTOR_BLOCK;
+
+	if (a->enable_sud) {
+		t_sel_ptr = &sel;
+		t_sigsys_count = 0;
+
+		struct sud_thread_config tc;
+		memset(&tc, 0, sizeof(tc));
+		tc.selector_addr = (uint64_t)(uintptr_t)&sel;
+		tc.flags = SUD_TFLAG_DELIVER_SIGSYS |
+		    SUD_TFLAG_EXCLUDE_RANGES |
+		    SUD_TFLAG_SELECTOR_PTR;
+		tc.nranges = 1;
+		tc.ranges[0].start = a->stub_a_page;
+		tc.ranges[0].end = a->stub_a_page + 4096;
+
+		if (ioctl(a->fd, SUD_IOC_SET_THREAD, &tc) != 0) {
+			perror("worker SUD_IOC_SET_THREAD");
+			abort();
+		}
+		uint64_t xlo = 0, xhi = 0;
+		a->result = call_stub_b_with_xmm(a->stub_b,
+		    0x0123456789ABCDEFULL, 0xFEDCBA9876543210ULL, &xlo, &xhi);
+		sel = SUD_SELECTOR_ALLOW;
+		assert(xlo == 0x0123456789ABCDEFULL);
+		assert(xhi == 0xFEDCBA9876543210ULL);
+		a->sigsys_seen = t_sigsys_count;
+		/* Intentionally exit via pthread_exit WITHOUT SUD_IOC_CLEAR_THREAD
+		 * to exercise automatic SYS_extexit cleanup in sud.ko. */
+		pthread_exit(NULL);
+	} else {
+		t_sigsys_count = 0;
+		a->result = a->stub_a();
+		a->sigsys_seen = t_sigsys_count;
+		return NULL;
+	}
+}
+
+static void
+run_v2_tests(int fd)
+{
+	struct sigaction sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_sigaction = wine_sigsys_handler;
+	sa.sa_flags = SA_SIGINFO;
+	sigemptyset(&sa.sa_mask);
+	if (sigaction(SIGSYS, &sa, NULL) != 0) {
+		perror("sigaction SIGSYS");
+		abort();
+	}
+
+	/* Page A (exempt): native DragonFly SYS_getpid (20) */
+	uint8_t *page_a = mmap(NULL, 4096,
+	    PROT_READ | PROT_WRITE | PROT_EXEC,
+	    MAP_PRIVATE | MAP_ANON, -1, 0);
+	assert(page_a != MAP_FAILED);
+	static const uint8_t stub_a_code[] = {
+		0x48, 0xc7, 0xc0, 0x14, 0x00, 0x00, 0x00, /* mov $20, %rax */
+		0x0f, 0x05,                               /* syscall */
+		0xc3                                      /* ret */
+	};
+	memcpy(page_a, stub_a_code, sizeof(stub_a_code));
+
+	/* Page B (monitored): Wine win32u syscall 0x1042 with %r10 arg */
+	uint8_t *page_b = mmap(NULL, 4096,
+	    PROT_READ | PROT_WRITE | PROT_EXEC,
+	    MAP_PRIVATE | MAP_ANON, -1, 0);
+	assert(page_b != MAP_FAILED);
+	static const uint8_t stub_b_code[] = {
+		0x48, 0xc7, 0xc0, 0x42, 0x10, 0x00, 0x00, /* mov $0x1042, %rax */
+		0x49, 0xc7, 0xc2, 0x44, 0x33, 0x22, 0x11, /* mov $0x11223344, %r10 */
+		0x48, 0xc7, 0xc2, 0x22, 0x00, 0x00, 0x00, /* mov $0x22, %rdx */
+		0x49, 0xc7, 0xc0, 0x33, 0x00, 0x00, 0x00, /* mov $0x33, %r8 */
+		0x49, 0xc7, 0xc1, 0x44, 0x00, 0x00, 0x00, /* mov $0x44, %r9 */
+		0x0f, 0x05,                               /* syscall (offset 35..36) */
+		0xc3                                      /* ret (offset 37) */
+	};
+	memcpy(page_b, stub_b_code, sizeof(stub_b_code));
+	uint64_t stub_b_ret_rip = (uint64_t)(uintptr_t)(page_b + 37);
+
+	uint64_t (*stub_a)(void) = (uint64_t (*)(void))page_a;
+	uint64_t (*stub_b)(void) = (uint64_t (*)(void))page_b;
+	int my_pid = (int)getpid();
+
+	/* Test 2a: SIGSYS + selector_addr + exempt range + win32u 0x1042 + %r10 + xmm0 */
+	volatile uint8_t sel = SUD_SELECTOR_ALLOW;
+	t_sel_ptr = &sel;
+	t_sigsys_count = 0;
+
+	struct sud_thread_config tc;
+	memset(&tc, 0, sizeof(tc));
+	tc.selector_addr = (uint64_t)(uintptr_t)&sel;
+	tc.flags = SUD_TFLAG_DELIVER_SIGSYS |
+	    SUD_TFLAG_EXCLUDE_RANGES |
+	    SUD_TFLAG_SELECTOR_PTR;
+	tc.nranges = 1;
+	tc.ranges[0].start = (uint64_t)(uintptr_t)page_a;
+	tc.ranges[0].end = (uint64_t)(uintptr_t)page_a + 4096;
+
+	if (ioctl(fd, SUD_IOC_SET_THREAD, &tc) != 0) {
+		perror("SUD_IOC_SET_THREAD");
+		abort();
+	}
+
+	/* ALLOW bypasses interception even outside exempt range */
+	uint64_t xlo = 0, xhi = 0;
+	assert((int)stub_a() == my_pid);
+	assert(t_sigsys_count == 0);
+
+	/* BLOCK still exempts page_a by RIP range */
+	sel = SUD_SELECTOR_BLOCK;
+	assert((int)stub_a() == my_pid);
+	assert(t_sigsys_count == 0);
+
+	/* BLOCK intercepts page_b (win32u 0x1042) via SIGSYS with full state */
+	uint64_t r = call_stub_b_with_xmm(stub_b,
+	    0x1122334455667788ULL, 0x99AABBCCDDEEFF00ULL, &xlo, &xhi);
+	sel = SUD_SELECTOR_ALLOW;
+	assert(r == 0xCAFEBABEULL);
+	assert(t_sigsys_count == 1);
+	assert(t_last_si_code == SUD_SI_USER_DISPATCH);
+	assert(t_last_si_addr == stub_b_ret_rip);
+	assert(t_last_rax == 0x1042ULL);
+	assert(t_last_r10 == 0x11223344ULL);
+	assert(t_last_rdx == 0x22ULL);
+	assert(t_last_r8 == 0x33ULL);
+	assert(t_last_r9 == 0x44ULL);
+	assert(t_last_rcx == stub_b_ret_rip);
+	assert(t_handler_pid == my_pid);
+	assert(xlo == 0x1122334455667788ULL);
+	assert(xhi == 0x99AABBCCDDEEFF00ULL);
+	printf("[test_sud] v2a SIGSYS/win32u/r10/xmm0 OK\n");
+
+	/* Test 2b: Per-LWP isolation + SYS_extexit auto-cleanup */
+	struct v2_thread_arg ta, tb;
+	memset(&ta, 0, sizeof(ta));
+	ta.fd = fd; ta.stub_a = stub_a; ta.stub_b = stub_b;
+	ta.stub_a_page = (uint64_t)(uintptr_t)page_a;
+	ta.enable_sud = 1; ta.expected_pid = my_pid;
+	memset(&tb, 0, sizeof(tb));
+	tb.fd = fd; tb.stub_a = stub_a; tb.stub_b = stub_b;
+	tb.stub_a_page = (uint64_t)(uintptr_t)page_a;
+	tb.enable_sud = 0; tb.expected_pid = my_pid;
+
+	pthread_t th_a, th_b;
+	assert(pthread_create(&th_a, NULL, v2_worker, &ta) == 0);
+	assert(pthread_create(&th_b, NULL, v2_worker, &tb) == 0);
+	assert(pthread_join(th_a, NULL) == 0);
+	assert(pthread_join(th_b, NULL) == 0);
+	assert(ta.result == 0xCAFEBABEULL && ta.sigsys_seen == 1);
+	assert((int)tb.result == my_pid && tb.sigsys_seen == 0);
+	printf("[test_sud] v2b per-LWP isolation & extexit cleanup OK\n");
+
+	/* Test 2c: Invalid selector value kills process with SIGSYS */
+	pid_t cpid = fork();
+	assert(cpid >= 0);
+	if (cpid == 0) {
+		volatile uint8_t bad_sel = 0x42;
+		t_sel_ptr = &bad_sel;
+		struct sud_thread_config ctc;
+		memset(&ctc, 0, sizeof(ctc));
+		ctc.selector_addr = (uint64_t)(uintptr_t)&bad_sel;
+		ctc.flags = SUD_TFLAG_DELIVER_SIGSYS |
+		    SUD_TFLAG_EXCLUDE_RANGES |
+		    SUD_TFLAG_SELECTOR_PTR;
+		if (ioctl(fd, SUD_IOC_SET_THREAD, &ctc) != 0)
+			_exit(99);
+		(void)stub_b();
+		_exit(98);
+	}
+	int st = 0;
+	assert(waitpid(cpid, &st, 0) == cpid);
+	assert(WIFSIGNALED(st) && WTERMSIG(st) == SIGSYS);
+	printf("[test_sud] v2c invalid selector fatal SIGSYS OK\n");
+
+	/* Test 2d: SUD_IOC_CLEAR_THREAD removes entry and second call gives ENOENT */
+	if (ioctl(fd, SUD_IOC_CLEAR_THREAD) != 0) {
+		perror("SUD_IOC_CLEAR_THREAD");
+		abort();
+	}
+	assert((int)stub_a() == my_pid);
+	errno = 0;
+	assert(ioctl(fd, SUD_IOC_CLEAR_THREAD) == -1 && errno == ENOENT);
+	printf("[test_sud] v2d SUD_IOC_CLEAR_THREAD OK\n");
+
+	munmap(page_a, 4096);
+	munmap(page_b, 4096);
+}
+
 int
 main(void)
 {
@@ -74,7 +344,7 @@ main(void)
 		return 1;
 	}
 	printf("[test_sud] version=%u\n", ver);
-	assert(ver == SUD_VERSION);
+	assert(ver >= 1);
 
 	/*
 	 * Emit a small RWX guest code page:
@@ -152,6 +422,13 @@ main(void)
 		return 1;
 	}
 	dfly_set_tls_area(1, NULL, 0);
+
+	if (ver >= 2) {
+		run_v2_tests(fd);
+	} else {
+		printf("[test_sud] v2 tests skipped (loaded sud version=%u)\n", ver);
+	}
+
 	close(fd);
 	printf("[test_sud] PASS\n");
 	return 0;
