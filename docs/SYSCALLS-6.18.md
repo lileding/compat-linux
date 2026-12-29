@@ -8,10 +8,10 @@ All **381** Linux 6.18 x86_64 syscalls (`0..469`) are explicitly classified in [
 
 | Category | Count | Behavior |
 | --- | ---: | --- |
-| **Implemented** | 244 | Translated to DragonFly BSD or emulated in userspace |
+| **Implemented** | 247 | Translated to DragonFly BSD or emulated in userspace |
 | **Unsupported (`-EOPNOTSUPP`)** | 16 | Extended attributes (`xattr` / `*xattrat`) |
 | **Denied (`-EPERM`)** | 25 | Privileged kernel, admin, and hardware syscalls |
-| **Silent fallback (`-ENOSYS`)** | 96 | Obsolete syscalls and optional modern subsystems with safe userland fallbacks |
+| **Silent fallback (`-ENOSYS`)** | 93 | Obsolete syscalls and optional modern subsystems with safe userland fallbacks |
 | **Total** | 381 | 100% explicitly classified |
 
 ## Complete Table
@@ -353,7 +353,7 @@ All **381** Linux 6.18 x86_64 syscalls (`0..469`) are explicitly classified in [
 | 332 | `statx` | Implemented |
 | 333 | `io_pgetevents` | `-ENOSYS` |
 | 334 | `rseq` | `-ENOSYS` |
-| 424 | `pidfd_send_signal` | `-ENOSYS` |
+| 424 | `pidfd_send_signal` | Implemented |
 | 425 | `io_uring_setup` | `-ENOSYS` |
 | 426 | `io_uring_enter` | `-ENOSYS` |
 | 427 | `io_uring_register` | `-ENOSYS` |
@@ -363,8 +363,8 @@ All **381** Linux 6.18 x86_64 syscalls (`0..469`) are explicitly classified in [
 | 431 | `fsconfig` | `-ENOSYS` |
 | 432 | `fsmount` | `-ENOSYS` |
 | 433 | `fspick` | `-ENOSYS` |
-| 434 | `pidfd_open` | `-ENOSYS` |
-| 435 | `clone3` | `-ENOSYS` |
+| 434 | `pidfd_open` | Implemented |
+| 435 | `clone3` | Implemented |
 | 436 | `close_range` | Implemented |
 | 437 | `openat2` | Implemented |
 | 438 | `pidfd_getfd` | `-ENOSYS` |

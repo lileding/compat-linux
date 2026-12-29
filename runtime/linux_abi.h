@@ -247,6 +247,9 @@
 #define L_SYS_pwritev2		328
 #define L_SYS_statx		332
 #define L_SYS_rseq		334
+#define L_SYS_pidfd_send_signal	424
+#define L_SYS_pidfd_open	434
+#define L_SYS_clone3		435
 #define L_SYS_close_range	436
 #define L_SYS_openat2		437
 #define L_SYS_faccessat2	439
@@ -256,6 +259,8 @@
 #define L_P_ALL			0
 #define L_P_PID			1
 #define L_P_PGID		2
+#define L_P_PIDFD		3
+#define L_PIDFD_NONBLOCK	L_O_NONBLOCK
 #define L_WSTOPPED		2
 #define L_WEXITED		4
 #define L_WNOWAIT		0x01000000U
@@ -444,12 +449,29 @@ _Static_assert(sizeof(struct linux_iovec) == 16, "linux_iovec size");
 
 /* Linux clone flags */
 #define L_CLONE_VM		0x00000100ULL
+#define L_CLONE_PIDFD		0x00001000ULL
 #define L_CLONE_VFORK		0x00004000ULL
 #define L_CLONE_THREAD		0x00010000ULL
 #define L_CLONE_SETTLS		0x00080000ULL
 #define L_CLONE_PARENT_SETTID	0x00100000ULL
 #define L_CLONE_CHILD_CLEARTID	0x00200000ULL
+#define L_CLONE_DETACHED	0x00400000ULL
 #define L_CLONE_CHILD_SETTID	0x01000000ULL
+#define L_CLONE_INTO_CGROUP	0x200000000ULL
+
+struct linux_clone_args {
+	uint64_t	flags;
+	uint64_t	pidfd;
+	uint64_t	child_tid;
+	uint64_t	parent_tid;
+	uint64_t	exit_signal;
+	uint64_t	stack;
+	uint64_t	stack_size;
+	uint64_t	tls;
+	uint64_t	set_tid;
+	uint64_t	set_tid_size;
+	uint64_t	cgroup;
+};
 
 /* Linux open/at/fcntl constants */
 #define L_O_ACCMODE		0x0003
@@ -485,6 +507,8 @@ _Static_assert(sizeof(struct linux_iovec) == 16, "linux_iovec size");
 #define L_F_SETFD		2
 #define L_F_GETFL		3
 #define L_F_SETFL		4
+#define L_F_SETOWN		8
+#define L_F_GETOWN		9
 #define L_F_DUPFD_CLOEXEC	1030
 #define L_F_SETPIPE_SZ		1031
 #define L_F_GETPIPE_SZ		1032
@@ -498,8 +522,13 @@ _Static_assert(sizeof(struct linux_iovec) == 16, "linux_iovec size");
 /* Linux futex ops */
 #define L_FUTEX_WAIT		0
 #define L_FUTEX_WAKE		1
+#define L_FUTEX_REQUEUE		3
+#define L_FUTEX_CMP_REQUEUE	4
+#define L_FUTEX_WAKE_OP		5
 #define L_FUTEX_WAIT_BITSET	9
 #define L_FUTEX_WAKE_BITSET	10
+#define L_FUTEX_PRIVATE_FLAG	128
+#define L_FUTEX_CLOCK_REALTIME	256
 
 /* Linux prctl ops */
 #define L_PR_SET_PDEATHSIG	1
@@ -528,6 +557,11 @@ _Static_assert(sizeof(struct linux_iovec) == 16, "linux_iovec size");
 #define L_EFD_NONBLOCK		0x00800
 #define L_EFD_CLOEXEC		0x80000
 #define L_FIONBIO		0x5421
+#define L_FIOASYNC		0x5452
+#define L_FIOSETOWN		0x8901
+#define L_SIOCSPGRP		0x8902
+#define L_FIOGETOWN		0x8903
+#define L_SIOCGPGRP		0x8904
 #define L_FIONCLEX		0x5450
 #define L_FIOCLEX		0x5451
 #define L_TCGETS		0x5401

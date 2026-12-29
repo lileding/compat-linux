@@ -1,0 +1,202 @@
+#!/bin/sh
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPO_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+CL="${COMPAT_LINUX_BIN:-$REPO_DIR/build/compat-linux}"
+TRIXIE_ROOT="${1:-$REPO_DIR/build/trixie-root}"
+HOST_CC="${HOST_CC:-/usr/bin/cc}"
+CLEAN_ENV_PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+
+if [ ! -x "$CL" ]; then
+	echo "error: compat-linux binary not found: $CL" >&2
+	exit 1
+fi
+if [ ! -x "$TRIXIE_ROOT/usr/bin/gcc" ]; then
+	echo "error: gcc missing in $TRIXIE_ROOT" >&2
+	exit 1
+fi
+
+TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/compat-linux-bench.XXXXXX")
+trap 'rm -rf "$TMPDIR"' EXIT INT TERM
+
+cat > "$TMPDIR/bench.c" <<'CEOF'
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+static uint64_t
+now_ns(void)
+{
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+		abort();
+	return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static void
+report(const char *name, uint64_t iters, uint64_t dt_ns)
+{
+	double per_op = (double)dt_ns / (double)iters;
+	printf("%-28s %.2f\n", name, per_op);
+}
+
+int
+main(void)
+{
+	volatile uint64_t sink = 0;
+	uint64_t t0, t1, i;
+
+	/* 1. getpid() */
+	const uint64_t n_getpid = 200000;
+	t0 = now_ns();
+	for (i = 0; i < n_getpid; i++)
+		sink += (uint64_t)getpid();
+	t1 = now_ns();
+	report("getpid", n_getpid, t1 - t0);
+
+	/* 2. clock_gettime(CLOCK_MONOTONIC) */
+	const uint64_t n_mono = 500000;
+	struct timespec ts;
+	t0 = now_ns();
+	for (i = 0; i < n_mono; i++) {
+		clock_gettime(CLOCK_MONOTONIC, &ts);
+		sink += (uint64_t)ts.tv_nsec;
+	}
+	t1 = now_ns();
+	report("clock_gettime(MONO)", n_mono, t1 - t0);
+
+	/* 3. clock_gettime(CLOCK_MONOTONIC_COARSE) */
+#ifdef CLOCK_MONOTONIC_COARSE
+	const clockid_t cclk = CLOCK_MONOTONIC_COARSE;
+#else
+	const clockid_t cclk = CLOCK_MONOTONIC_FAST;
+#endif
+	const uint64_t n_coarse = 2000000;
+	t0 = now_ns();
+	for (i = 0; i < n_coarse; i++) {
+		clock_gettime(cclk, &ts);
+		sink += (uint64_t)ts.tv_nsec;
+	}
+	t1 = now_ns();
+	report("clock_gettime(COARSE)", n_coarse, t1 - t0);
+
+	/* 4. gettimeofday() */
+	const uint64_t n_gtod = 2000000;
+	struct timeval tv;
+	t0 = now_ns();
+	for (i = 0; i < n_gtod; i++) {
+		gettimeofday(&tv, NULL);
+		sink += (uint64_t)tv.tv_usec;
+	}
+	t1 = now_ns();
+	report("gettimeofday", n_gtod, t1 - t0);
+
+	/* 5. pipe 1-byte write+read round-trip */
+	const uint64_t n_pipe = 50000;
+	int fds[2];
+	if (pipe(fds) != 0)
+		abort();
+	char b = 'x';
+	t0 = now_ns();
+	for (i = 0; i < n_pipe; i++) {
+		if (write(fds[1], &b, 1) != 1)
+			abort();
+		if (read(fds[0], &b, 1) != 1)
+			abort();
+		sink += (uint64_t)b;
+	}
+	t1 = now_ns();
+	close(fds[0]);
+	close(fds[1]);
+	report("pipe_1b_wr_rd", n_pipe, t1 - t0);
+
+	/* 6. stat("/etc/hosts") */
+	const uint64_t n_stat = 50000;
+	struct stat st;
+	t0 = now_ns();
+	for (i = 0; i < n_stat; i++) {
+		if (stat("/etc/hosts", &st) != 0)
+			abort();
+		sink += (uint64_t)st.st_size;
+	}
+	t1 = now_ns();
+	report("stat(/etc/hosts)", n_stat, t1 - t0);
+
+	(void)sink;
+	return 0;
+}
+CEOF
+
+echo "=== Building & timing micro-benchmark ==="
+t0=$(python3 -c 'import time; print(f"{time.monotonic():.6f}")')
+"$HOST_CC" -O2 "$TMPDIR/bench.c" -o "$TMPDIR/bench_native"
+t1=$(python3 -c 'import time; print(f"{time.monotonic():.6f}")')
+native_cc_ms=$(python3 -c "print(f'{($t1 - $t0) * 1000:.1f}')")
+
+"$TMPDIR/bench_native" > "$TMPDIR/native.out"
+
+cp "$TMPDIR/bench.c" "$TRIXIE_ROOT/tmp/bench_src.c"
+t0=$(python3 -c 'import time; print(f"{time.monotonic():.6f}")')
+env -i PATH="$CLEAN_ENV_PATH" HOME=/tmp \
+	"$CL" -C "$TRIXIE_ROOT" /usr/bin/gcc -O2 /tmp/bench_src.c -o /tmp/bench_linux
+t1=$(python3 -c 'import time; print(f"{time.monotonic():.6f}")')
+linux_cc_ms=$(python3 -c "print(f'{($t1 - $t0) * 1000:.1f}')")
+
+env -i PATH="$CLEAN_ENV_PATH" HOME=/tmp \
+	"$CL" -C "$TRIXIE_ROOT" /tmp/bench_linux > "$TMPDIR/linux.out"
+rm -f "$TRIXIE_ROOT/tmp/bench_src.c" "$TRIXIE_ROOT/tmp/bench_linux"
+
+echo ""
+echo "=== Native DragonFly vs compat-linux (ns/op) ==="
+python3 - "$TMPDIR/native.out" "$TMPDIR/linux.out" <<'PYEOF'
+import sys
+def load(p):
+    d = {}
+    for line in open(p):
+        parts = line.split()
+        if len(parts) == 2:
+            d[parts[0]] = float(parts[1])
+    return d
+nat = load(sys.argv[1])
+lin = load(sys.argv[2])
+print(f"{'Benchmark':<28} {'Native (ns)':>12} {'compat (ns)':>12} {'Ratio':>8}")
+print("-" * 64)
+for k in nat:
+    nv = nat[k]
+    lv = lin.get(k, float('nan'))
+    ratio = lv / nv if nv > 0 else float('nan')
+    print(f"{k:<28} {nv:>12.2f} {lv:>12.2f} {ratio:>7.2f}x")
+PYEOF
+
+echo ""
+echo "=== Macro: compile bench.c (-O2) ==="
+printf "Native DragonFly cc -O2:     %s ms\n" "$native_cc_ms"
+printf "compat-linux trixie gcc -O2: %s ms\n" "$linux_cc_ms"
+
+if [ -x "$TRIXIE_ROOT/usr/bin/redis-server" ] && [ -x "$TRIXIE_ROOT/usr/bin/redis-benchmark" ]; then
+	echo ""
+	echo "=== Macro: redis-benchmark (compat-linux, 20000 reqs, SET/GET) ==="
+	env -i PATH="$CLEAN_ENV_PATH" HOME=/tmp \
+		"$CL" -C "$TRIXIE_ROOT" /bin/sh -c 'set -eu
+WORK="/tmp/rbench.$$"
+mkdir -p "$WORK"
+redis-server --bind 127.0.0.1 --port 56380 --dir "$WORK" --daemonize no --save "" --loglevel warning >"$WORK/r.log" 2>&1 &
+RPID=$!
+trap "redis-cli -h 127.0.0.1 -p 56380 SHUTDOWN NOSAVE >/dev/null 2>&1 || kill $RPID >/dev/null 2>&1 || true; wait $RPID >/dev/null 2>&1 || true; rm -rf $WORK" EXIT INT TERM
+i=0
+while [ "$i" -lt 50 ]; do
+	if [ "$(redis-cli -h 127.0.0.1 -p 56380 PING 2>/dev/null || true)" = "PONG" ]; then
+		break
+	fi
+	sleep 0.1
+	i=$((i + 1))
+done
+redis-benchmark -h 127.0.0.1 -p 56380 -t set,get -n 20000 -c 16 -q
+'
+fi

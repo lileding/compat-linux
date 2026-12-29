@@ -492,11 +492,16 @@ madv_parse_map_line(char *line, uint64_t req_lo, uint64_t req_hi,
 	if (toks[5][0] == 'r') prot |= 1;
 	if (toks[5][1] == 'w') prot |= 2;
 	if (toks[5][2] == 'x') prot |= 4;
-	int64_t ref_count = parse_dec_tok(toks[6]);
 	const char *type = toks[11];
-	int is_priv_anon = (ref_count <= 1) &&
-	    (k_streq(type, "default") || k_streq(type, "swap") ||
-	     k_streq(type, "none"));
+	/*
+	 * DragonFly coalesces adjacent MAP_PRIVATE|MAP_ANON entries split by
+	 * mprotect into a single OBJT_DEFAULT object with ref_count > 1 (e.g.
+	 * jemalloc's MADV_DONTNEED probe page next to translator mappings).
+	 * Real MAP_SHARED regions are filtered by g_shared_mmaps[] above.
+	 */
+	(void)parse_dec_tok;
+	int is_priv_anon = k_streq(type, "default") ||
+	    k_streq(type, "swap") || k_streq(type, "none");
 	out[*nout].start = ov_lo;
 	out[*nout].len = ov_hi - ov_lo;
 	out[*nout].prot = prot;

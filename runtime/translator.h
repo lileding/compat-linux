@@ -175,6 +175,10 @@ int64_t handle_poll(uint64_t fds_ptr, uint64_t nfds, uint64_t timeout_ms);
 int64_t handle_ppoll(uint64_t fds_ptr, uint64_t nfds, uint64_t ts_ptr);
 int64_t handle_pselect6(uint64_t nfds, uint64_t rfds, uint64_t wfds,
     uint64_t efds, uint64_t ts_ptr, uint64_t sigarg_ptr);
+int64_t handle_pidfd_open(uint64_t pid, uint64_t flags);
+int64_t handle_pidfd_send_signal(uint64_t pidfd, uint64_t sig,
+    uint64_t info_ptr, uint64_t flags);
+int pidfd_get_pid(int fd, int32_t *pid_out);
 
 /* tr_proc.c */
 int linux_rlimit_to_dfly(uint64_t lres, uint64_t *dres);
@@ -182,7 +186,7 @@ int64_t handle_prlimit64(uint64_t pid, uint64_t lres, uint64_t new_ptr,
     uint64_t old_ptr);
 int64_t handle_prctl(uint64_t opt, uint64_t arg2);
 int64_t handle_futex(uint64_t uaddr, uint64_t op, uint64_t val,
-    uint64_t timeout_ptr);
+    uint64_t timeout_ptr, uint64_t uaddr2, uint64_t val3);
 int64_t handle_process_fork(struct sud_uframe *uf, uint64_t flags,
     uint64_t child_stack, uint64_t parent_tid, uint64_t child_tid,
     uint64_t newtls);
@@ -200,6 +204,7 @@ int64_t handle_sched_get_priority_max(uint64_t policy);
 int64_t handle_sched_get_priority_min(uint64_t policy);
 int64_t handle_sched_rr_get_interval(uint64_t pid, uint64_t tp_ptr);
 int64_t handle_clone(struct sud_uframe *uf);
+int64_t handle_clone3(struct sud_uframe *uf);
 int64_t handle_tgkill(int64_t tgid, int64_t tid, int lsig);
 int64_t handle_kill(int64_t pid, int lsig);
 void tr_timers_reset_after_fork(void);

@@ -75,6 +75,127 @@ ino_find_locked(int fd)
 	return NULL;
 }
 
+#define PIDFD_MAX_INSTANCES	64
+
+struct pidfd_entry {
+	int		in_use;
+	int		kq_fd;
+	int32_t		pid;
+	int		nonblock;
+};
+
+static struct pidfd_entry g_pidfds[PIDFD_MAX_INSTANCES];
+static volatile int g_pfd_lock = 0;
+static int g_pfd_count = 0;
+
+static void pfd_lock(void) { while (__atomic_test_and_set(&g_pfd_lock, __ATOMIC_ACQUIRE)) ; }
+static void pfd_unlock(void) { __atomic_clear(&g_pfd_lock, __ATOMIC_RELEASE); }
+
+static struct pidfd_entry *
+pfd_find_locked(int fd)
+{
+	for (int i = 0; i < PIDFD_MAX_INSTANCES; i++) {
+		if (g_pidfds[i].in_use && g_pidfds[i].kq_fd == fd)
+			return &g_pidfds[i];
+	}
+	return NULL;
+}
+
+int
+pidfd_get_pid(int fd, int32_t *pid_out)
+{
+	if (__atomic_load_n(&g_pfd_count, __ATOMIC_ACQUIRE) == 0)
+		return -1;
+	pfd_lock();
+	struct pidfd_entry *p = pfd_find_locked(fd);
+	if (p == NULL) {
+		pfd_unlock();
+		return -1;
+	}
+	if (pid_out != NULL)
+		*pid_out = p->pid;
+	pfd_unlock();
+	return 0;
+}
+
+int64_t
+handle_pidfd_open(uint64_t pid_arg, uint64_t flags)
+{
+	int32_t pid = (int32_t)pid_arg;
+	if (pid <= 0)
+		return -L_EINVAL;
+	if (flags & ~(uint64_t)L_PIDFD_NONBLOCK)
+		return -L_EINVAL;
+
+	int64_t kr = dfly_syscall2(DFLY_SYS_kill, (uint64_t)(int64_t)pid, 0);
+	if (kr == -3)
+		return -L_ESRCH;
+
+	int64_t kq = dfly_syscall0(DFLY_SYS_kqueue);
+	if (kq < 0)
+		return bsd_neg_to_linux(kq);
+	dfly_syscall3(DFLY_SYS_fcntl, (uint64_t)kq, DFLY_F_SETFD,
+	    DFLY_FD_CLOEXEC);
+
+	struct dfly_kevent kev;
+	k_bzero(&kev, sizeof(kev));
+	kev.ident = (uint64_t)(int64_t)pid;
+	kev.filter = DFLY_EVFILT_PROC;
+	kev.flags = DFLY_EV_ADD | DFLY_EV_ENABLE;
+	kev.fflags = DFLY_NOTE_EXIT;
+	int64_t r = dfly_syscall6(DFLY_SYS_kevent, (uint64_t)kq,
+	    (uint64_t)(uintptr_t)&kev, 1, 0, 0, 0);
+	if (r < 0) {
+		dfly_syscall1(DFLY_SYS_close, (uint64_t)kq);
+		return bsd_neg_to_linux(r);
+	}
+
+	pfd_lock();
+	struct pidfd_entry *slot = NULL;
+	for (int i = 0; i < PIDFD_MAX_INSTANCES; i++) {
+		if (!g_pidfds[i].in_use) {
+			slot = &g_pidfds[i];
+			break;
+		}
+	}
+	if (slot == NULL) {
+		pfd_unlock();
+		dfly_syscall1(DFLY_SYS_close, (uint64_t)kq);
+		return -L_EMFILE;
+	}
+	slot->in_use = 1;
+	slot->kq_fd = (int)kq;
+	slot->pid = pid;
+	slot->nonblock = (flags & L_PIDFD_NONBLOCK) ? 1 : 0;
+	__atomic_add_fetch(&g_pfd_count, 1, __ATOMIC_RELEASE);
+	pfd_unlock();
+	return kq;
+}
+
+int64_t
+handle_pidfd_send_signal(uint64_t pidfd_arg, uint64_t sig_arg,
+    uint64_t info_ptr, uint64_t flags)
+{
+	if (flags != 0)
+		return -L_EINVAL;
+	int32_t pid = 0;
+	if (pidfd_get_pid((int)(int32_t)pidfd_arg, &pid) < 0) {
+		int64_t fr = dfly_syscall3(DFLY_SYS_fcntl, pidfd_arg,
+		    DFLY_F_GETFD, 0);
+		if (fr < 0)
+			return -L_EBADF;
+		return -L_EINVAL;
+	}
+	if (info_ptr != 0) {
+		/* Validate user siginfo si_code if needed; allow SI_USER/SI_QUEUE (<= 0). */
+		int32_t si_code = 0;
+		k_memcpy(&si_code, (const void *)(uintptr_t)(info_ptr + 8), 4);
+		if (si_code >= 0 && si_code != 0)
+			return -L_EPERM;
+	}
+	return handle_kill((int64_t)pid, (int)(int32_t)sig_arg);
+}
+
 #define SFD_MAX_INSTANCES	16
 
 struct sfd_entry {
@@ -831,6 +952,15 @@ handle_close(uint64_t fd)
 		}
 		sfd_unlock();
 	}
+	if (__atomic_load_n(&g_pfd_count, __ATOMIC_ACQUIRE) > 0) {
+		pfd_lock();
+		struct pidfd_entry *p = pfd_find_locked((int)fd);
+		if (p != NULL) {
+			p->in_use = 0;
+			__atomic_sub_fetch(&g_pfd_count, 1, __ATOMIC_RELEASE);
+		}
+		pfd_unlock();
+	}
 	nl_close_fd((int)fd);
 	tr_procfs_on_close((int)fd);
 	tr_mmap_on_close((int)fd);
@@ -846,6 +976,12 @@ handle_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg)
 	case L_F_SETFD:
 		return bsd_neg_to_linux(
 		    dfly_syscall3(DFLY_SYS_fcntl, fd, cmd, arg));
+	case L_F_SETOWN:
+		return bsd_neg_to_linux(
+		    dfly_syscall3(DFLY_SYS_fcntl, fd, DFLY_F_SETOWN, arg));
+	case L_F_GETOWN:
+		return bsd_neg_to_linux(
+		    dfly_syscall3(DFLY_SYS_fcntl, fd, DFLY_F_GETOWN, arg));
 	case L_F_GETFL: {
 		if (__atomic_load_n(&g_efd_count, __ATOMIC_ACQUIRE) > 0) {
 			efd_lock();
@@ -1267,6 +1403,7 @@ tr_fd_reset_locks_after_fork(void)
 	g_tfd_lock = 0;
 	g_ino_lock = 0;
 	g_sfd_lock = 0;
+	g_pfd_lock = 0;
 	nl_reset_lock_after_fork();
 	tr_procfs_reset_after_fork();
 }

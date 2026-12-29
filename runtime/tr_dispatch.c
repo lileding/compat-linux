@@ -371,6 +371,16 @@ sud_handle_syscall(struct sud_uframe *uf)
 	case L_SYS_clone:
 		ret = handle_clone(uf);
 		break;
+	case L_SYS_clone3:
+		ret = handle_clone3(uf);
+		break;
+	case L_SYS_pidfd_open:
+		ret = handle_pidfd_open(uf->rdi, uf->rsi);
+		break;
+	case L_SYS_pidfd_send_signal:
+		ret = handle_pidfd_send_signal(uf->rdi, uf->rsi, uf->rdx,
+		    uf->r10);
+		break;
 	case L_SYS_fork:
 	case L_SYS_vfork:
 		ret = handle_process_fork(uf, 0, 0, 0, 0, 0);
@@ -1069,7 +1079,8 @@ sud_handle_syscall(struct sud_uframe *uf)
 		break;
 	}
 	case L_SYS_futex:
-		ret = handle_futex(uf->rdi, uf->rsi, uf->rdx, uf->r10);
+		ret = handle_futex(uf->rdi, uf->rsi, uf->rdx, uf->r10,
+		    uf->r8, uf->r9);
 		break;
 	case L_SYS_sched_getparam: {
 		if (uf->rsi == 0) {
@@ -1827,7 +1838,6 @@ sud_handle_syscall(struct sud_uframe *uf)
 	case 331: /* pkey_free */
 	case 333: /* io_pgetevents */
 	case L_SYS_rseq: /* 334: rseq */
-	case 424: /* pidfd_send_signal */
 	case 425: /* io_uring_setup */
 	case 426: /* io_uring_enter */
 	case 427: /* io_uring_register */
@@ -1837,8 +1847,6 @@ sud_handle_syscall(struct sud_uframe *uf)
 	case 431: /* fsconfig */
 	case 432: /* fsmount */
 	case 433: /* fspick */
-	case 434: /* pidfd_open: Go os/exec falls back cleanly on ENOSYS */
-	case 435: /* clone3: glibc falls back cleanly to clone(56) */
 	case 438: /* pidfd_getfd */
 	case 440: /* process_madvise */
 	case 442: /* mount_setattr */

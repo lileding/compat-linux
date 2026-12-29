@@ -1171,6 +1171,21 @@ handle_ioctl(uint64_t fd, uint64_t req, uint64_t arg)
 	case L_FIONREAD:
 		return bsd_neg_to_linux(
 		    dfly_syscall3(DFLY_SYS_ioctl, fd, DFLY_FIONREAD, arg));
+	case L_FIOASYNC:
+		return bsd_neg_to_linux(
+		    dfly_syscall3(DFLY_SYS_ioctl, fd, DFLY_FIOASYNC, arg));
+	case L_FIOSETOWN:
+		return bsd_neg_to_linux(
+		    dfly_syscall3(DFLY_SYS_ioctl, fd, DFLY_FIOSETOWN, arg));
+	case L_FIOGETOWN:
+		return bsd_neg_to_linux(
+		    dfly_syscall3(DFLY_SYS_ioctl, fd, DFLY_FIOGETOWN, arg));
+	case L_SIOCSPGRP:
+		return bsd_neg_to_linux(
+		    dfly_syscall3(DFLY_SYS_ioctl, fd, DFLY_SIOCSPGRP, arg));
+	case L_SIOCGPGRP:
+		return bsd_neg_to_linux(
+		    dfly_syscall3(DFLY_SYS_ioctl, fd, DFLY_SIOCGPGRP, arg));
 	case L_TIOCGWINSZ:
 		return bsd_neg_to_linux(
 		    dfly_syscall3(DFLY_SYS_ioctl, fd, DFLY_TIOCGWINSZ, arg));

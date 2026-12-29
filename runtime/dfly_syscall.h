@@ -341,6 +341,8 @@ _Static_assert(sizeof(struct dfly_msqid_ds) == 160, "dfly_msqid_ds size");
 #define DFLY_F_SETFD		2
 #define DFLY_F_GETFL		3
 #define DFLY_F_SETFL		4
+#define DFLY_F_GETOWN		5
+#define DFLY_F_SETOWN		6
 #define DFLY_F_DUPFD_CLOEXEC	17
 #define DFLY_F_DUP2FD_CLOEXEC	18
 #define DFLY_F_GETPATH		19
@@ -394,6 +396,11 @@ _Static_assert(sizeof(struct dfly_msqid_ds) == 160, "dfly_msqid_ds size");
 #define DFLY_TIOCGPGRP		0x40047477UL
 #define DFLY_TIOCSPGRP		0x80047476UL
 #define DFLY_FIONREAD		0x4004667fUL
+#define DFLY_FIOGETOWN		0x4004667bUL
+#define DFLY_FIOSETOWN		0x8004667cUL
+#define DFLY_FIOASYNC		0x8004667dUL
+#define DFLY_SIOCSPGRP		0x80047308UL
+#define DFLY_SIOCGPGRP		0x40047309UL
 
 /* DragonFly socket constants */
 #define DFLY_AF_UNSPEC		0
@@ -472,8 +479,10 @@ _Static_assert(sizeof(struct dfly_msqid_ds) == 160, "dfly_msqid_ds size");
 #define DFLY_SS_ONSTACK		1
 #define DFLY_SS_DISABLE		4
 #define DFLY_EVFILT_VNODE	(-4)
+#define DFLY_EVFILT_PROC	(-5)
 #define DFLY_EVFILT_SIGNAL	(-6)
 #define DFLY_EVFILT_TIMER	(-7)
+#define DFLY_NOTE_EXIT		0x80000000U
 #define DFLY_NOTE_DELETE	0x0001U
 #define DFLY_NOTE_WRITE		0x0002U
 #define DFLY_NOTE_EXTEND	0x0004U

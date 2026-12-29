@@ -65,10 +65,16 @@ handle_prctl(uint64_t opt, uint64_t arg2)
 }
 
 int64_t
-handle_futex(uint64_t uaddr, uint64_t op, uint64_t val, uint64_t timeout_ptr)
+handle_futex(uint64_t uaddr, uint64_t op, uint64_t val, uint64_t timeout_ptr,
+    uint64_t uaddr2, uint64_t val3)
 {
+	if ((uaddr & 3ULL) != 0)
+		return -L_EINVAL;
+
 	uint64_t cmd = op & 0x7fULL;
 	if (cmd == L_FUTEX_WAIT || cmd == L_FUTEX_WAIT_BITSET) {
+		if (cmd == L_FUTEX_WAIT_BITSET && (uint32_t)val3 == 0)
+			return -L_EINVAL;
 		if (timeout_ptr == 0) {
 			for (;;) {
 				int64_t r = dfly_syscall3(DFLY_SYS_umtx_sleep,
@@ -81,16 +87,56 @@ handle_futex(uint64_t uaddr, uint64_t op, uint64_t val, uint64_t timeout_ptr)
 					continue;
 				return bsd_neg_to_linux(r);
 			}
+		}
+
+		struct linux_timespec ts;
+		k_memcpy(&ts, (const void *)(uintptr_t)timeout_ptr, sizeof(ts));
+		if (ts.tv_sec < 0 || ts.tv_nsec < 0 ||
+		    ts.tv_nsec >= 1000000000LL)
+			return -L_EINVAL;
+
+		uint64_t dclk = (cmd == L_FUTEX_WAIT_BITSET &&
+		    (op & L_FUTEX_CLOCK_REALTIME)) ?
+		    DFLY_CLOCK_REALTIME : DFLY_CLOCK_MONOTONIC;
+		struct linux_timespec now;
+		int64_t deadline_ns;
+		if (cmd == L_FUTEX_WAIT_BITSET) {
+			if (ts.tv_sec > 8000000000LL)
+				deadline_ns = 8000000000LL * 1000000000LL;
+			else
+				deadline_ns = ts.tv_sec * 1000000000LL +
+				    ts.tv_nsec;
 		} else {
-			const struct linux_timespec *ts =
-			    (const struct linux_timespec *)(uintptr_t)timeout_ptr;
-			if (ts->tv_sec < 0 || ts->tv_nsec < 0 ||
-			    ts->tv_nsec >= 1000000000LL)
-				return -L_EINVAL;
-			uint64_t us = (uint64_t)ts->tv_sec * 1000000ULL +
-			    (uint64_t)(ts->tv_nsec + 999LL) / 1000ULL;
-			if (us == 0 && (ts->tv_sec > 0 || ts->tv_nsec > 0))
-				us = 1;
+			int64_t cr = dfly_syscall2(DFLY_SYS_clock_gettime, dclk,
+			    (uint64_t)(uintptr_t)&now);
+			if (cr < 0)
+				return bsd_neg_to_linux(cr);
+			int64_t now_ns = now.tv_sec * 1000000000LL +
+			    now.tv_nsec;
+			int64_t delta_ns;
+			if (ts.tv_sec > 100000000LL)
+				delta_ns = 100000000LL * 1000000000LL;
+			else
+				delta_ns = ts.tv_sec * 1000000000LL +
+				    ts.tv_nsec;
+			deadline_ns = now_ns + delta_ns;
+		}
+
+		for (;;) {
+			int64_t cr = dfly_syscall2(DFLY_SYS_clock_gettime, dclk,
+			    (uint64_t)(uintptr_t)&now);
+			if (cr < 0)
+				return bsd_neg_to_linux(cr);
+			int64_t now_ns = now.tv_sec * 1000000000LL +
+			    now.tv_nsec;
+			int64_t rem_ns = deadline_ns - now_ns;
+			if (rem_ns <= 0) {
+				if (*(volatile int32_t *)(uintptr_t)uaddr !=
+				    (int32_t)val)
+					return -L_EAGAIN;
+				return -L_ETIMEDOUT;
+			}
+			uint64_t us = (uint64_t)(rem_ns + 999LL) / 1000ULL;
 			if (us > 1000000ULL)
 				us = 1000000ULL;
 			if (us == 0)
@@ -102,13 +148,80 @@ handle_futex(uint64_t uaddr, uint64_t op, uint64_t val, uint64_t timeout_ptr)
 			if (r == -16)
 				return -L_EAGAIN;
 			if (r == -35)
-				return -L_ETIMEDOUT;
+				continue;
 			return bsd_neg_to_linux(r);
 		}
 	} else if (cmd == L_FUTEX_WAKE || cmd == L_FUTEX_WAKE_BITSET) {
-		int64_t r = dfly_syscall2(DFLY_SYS_umtx_wakeup, uaddr, val);
+		if (cmd == L_FUTEX_WAKE_BITSET && (uint32_t)val3 == 0)
+			return -L_EINVAL;
+		if ((int32_t)val <= 0)
+			return 0;
+		int64_t r = dfly_syscall2(DFLY_SYS_umtx_wakeup, uaddr,
+		    (val == 1) ? 1 : 0);
 		if (r < 0)
 			return bsd_neg_to_linux(r);
+		return 0;
+	} else if (cmd == L_FUTEX_REQUEUE || cmd == L_FUTEX_CMP_REQUEUE) {
+		if ((uaddr2 & 3ULL) != 0)
+			return -L_EINVAL;
+		if ((int32_t)val < 0 || (int32_t)timeout_ptr < 0)
+			return -L_EINVAL;
+		if (cmd == L_FUTEX_CMP_REQUEUE &&
+		    *(volatile int32_t *)(uintptr_t)uaddr != (int32_t)val3)
+			return -L_EAGAIN;
+		int64_t r = dfly_syscall2(DFLY_SYS_umtx_wakeup, uaddr, 0);
+		if (r < 0)
+			return bsd_neg_to_linux(r);
+		return 0;
+	} else if (cmd == L_FUTEX_WAKE_OP) {
+		if ((uaddr2 & 3ULL) != 0)
+			return -L_EINVAL;
+		uint32_t v3 = (uint32_t)val3;
+		uint32_t op_op = (v3 >> 28) & 0xfU;
+		uint32_t cmp = (v3 >> 24) & 0xfU;
+		int32_t oparg = (int32_t)((v3 & 0x00fff000U) << 8) >> 20;
+		int32_t cmparg = (int32_t)((v3 & 0x00000fffU) << 20) >> 20;
+		if (op_op & 8U)
+			oparg = (int32_t)(1U << (oparg & 31));
+		if ((op_op & 7U) > 4U || cmp > 5U)
+			return -L_ENOSYS;
+
+		volatile int32_t *p2 = (volatile int32_t *)(uintptr_t)uaddr2;
+		int32_t oldval = __atomic_load_n(p2, __ATOMIC_RELAXED);
+		for (;;) {
+			int32_t newval = oldval;
+			switch (op_op & 7U) {
+			case 0: newval = oparg; break;
+			case 1: newval = oldval + oparg; break;
+			case 2: newval = oldval | oparg; break;
+			case 3: newval = oldval & ~oparg; break;
+			case 4: newval = oldval ^ oparg; break;
+			}
+			if (__atomic_compare_exchange_n(p2, &oldval, newval, 0,
+			    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+				break;
+		}
+		if ((int32_t)val > 0) {
+			int64_t r = dfly_syscall2(DFLY_SYS_umtx_wakeup, uaddr,
+			    (val == 1) ? 1 : 0);
+			if (r < 0)
+				return bsd_neg_to_linux(r);
+		}
+		int match = 0;
+		switch (cmp) {
+		case 0: match = (oldval == cmparg); break;
+		case 1: match = (oldval != cmparg); break;
+		case 2: match = (oldval < cmparg); break;
+		case 3: match = (oldval <= cmparg); break;
+		case 4: match = (oldval > cmparg); break;
+		case 5: match = (oldval >= cmparg); break;
+		}
+		if (match && (int32_t)timeout_ptr > 0) {
+			int64_t r = dfly_syscall2(DFLY_SYS_umtx_wakeup, uaddr2,
+			    (timeout_ptr == 1) ? 1 : 0);
+			if (r < 0)
+				return bsd_neg_to_linux(r);
+		}
 		return 0;
 	}
 	return -L_ENOSYS;
@@ -589,19 +702,23 @@ handle_wait4(uint64_t pid, uint64_t status_ptr, uint64_t lopts,
 	return bsd_neg_to_linux(r);
 }
 
-int64_t
-handle_clone(struct sud_uframe *uf)
+static int64_t
+handle_clone_common(struct sud_uframe *uf, uint64_t flags, uint64_t child_stack,
+    uint64_t parent_tid, uint64_t child_tid, uint64_t newtls,
+    uint64_t pidfd_ptr)
 {
-	uint64_t flags = uf->rdi;
-	uint64_t child_stack = uf->rsi;
-	uint64_t parent_tid = uf->rdx;
-	uint64_t child_tid = uf->r10;
-	uint64_t newtls = uf->r8;
-
 	if ((flags & (L_CLONE_VM | L_CLONE_THREAD)) !=
 	    (L_CLONE_VM | L_CLONE_THREAD)) {
-		return handle_process_fork(uf, flags, child_stack,
+		if ((flags & L_CLONE_PIDFD) && pidfd_ptr == 0)
+			return -L_EFAULT;
+		int64_t pid = handle_process_fork(uf, flags, child_stack,
 		    parent_tid, child_tid, newtls);
+		if (pid > 0 && (flags & L_CLONE_PIDFD)) {
+			int64_t pfd = handle_pidfd_open((uint64_t)pid, 0);
+			if (pfd >= 0)
+				*(int32_t *)(uintptr_t)pidfd_ptr = (int32_t)pfd;
+		}
+		return pid;
 	}
 
 	int64_t slab = dfly_syscall7(DFLY_SYS_mmap, 0, 65536ULL, 0x3 /* RW */,
@@ -643,6 +760,49 @@ handle_clone(struct sud_uframe *uf)
 		return bsd_neg_to_linux(r);
 	}
 	return (int64_t)new_tid;
+}
+
+int64_t
+handle_clone(struct sud_uframe *uf)
+{
+	uint64_t flags = uf->rdi;
+	uint64_t pidfd_ptr = (flags & L_CLONE_PIDFD) ? uf->rdx : 0;
+	return handle_clone_common(uf, flags, uf->rsi, uf->rdx, uf->r10,
+	    uf->r8, pidfd_ptr);
+}
+
+int64_t
+handle_clone3(struct sud_uframe *uf)
+{
+	uint64_t uargs_ptr = uf->rdi;
+	uint64_t size = uf->rsi;
+	if (size < 64 || size > 4096)
+		return -L_EINVAL;
+	if (uargs_ptr == 0)
+		return -L_EFAULT;
+
+	struct linux_clone_args ca;
+	k_bzero(&ca, sizeof(ca));
+	size_t csz = (size < sizeof(ca)) ? (size_t)size : sizeof(ca);
+	k_memcpy(&ca, (const void *)(uintptr_t)uargs_ptr, csz);
+
+	if (ca.set_tid_size != 0)
+		return -L_EPERM;
+	if (ca.flags & L_CLONE_INTO_CGROUP)
+		return -L_EPERM;
+	if (ca.exit_signal > 64)
+		return -L_EINVAL;
+	if ((ca.flags & L_CLONE_PIDFD) &&
+	    (ca.flags & (L_CLONE_DETACHED | L_CLONE_PARENT_SETTID |
+	    L_CLONE_THREAD)))
+		return -L_EINVAL;
+	if (ca.stack != 0 && ca.stack_size == 0)
+		return -L_EINVAL;
+
+	uint64_t child_stack = (ca.stack != 0) ?
+	    (ca.stack + ca.stack_size) : 0;
+	return handle_clone_common(uf, ca.flags, child_stack, ca.parent_tid,
+	    ca.child_tid, ca.tls, ca.pidfd);
 }
 
 int64_t
@@ -929,7 +1089,13 @@ handle_waitid(uint64_t idtype, uint64_t id, uint64_t infop_ptr,
 		didtype = DFLY_P_PID;
 	else if (idtype == L_P_PGID)
 		didtype = DFLY_P_PGID;
-	else
+	else if (idtype == L_P_PIDFD) {
+		int32_t pid = 0;
+		if (pidfd_get_pid((int)(int32_t)id, &pid) < 0)
+			return -L_EINVAL;
+		didtype = DFLY_P_PID;
+		id = (uint64_t)(int64_t)pid;
+	} else
 		return -L_EINVAL;
 
 	uint64_t dopts = 0;
