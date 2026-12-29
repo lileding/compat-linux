@@ -41,6 +41,10 @@ extern uint64_t g_vdso_base;
 extern uint64_t g_vdso_size;
 extern uint64_t g_stack_lo;
 extern uint64_t g_stack_hi;
+extern int g_sud_per_lwp_stack;
+
+_Static_assert(SUD_IOC_SET_STACK == DFLY_SUD_IOC_SET_STACK,
+    "SUD_IOC_SET_STACK mismatch");
 
 /* Linux auxv types */
 #define L_AT_NULL	0
@@ -796,35 +800,25 @@ main(int argc, char **argv, char **envp)
 
 	push_u64(&sp, (uint64_t)guest_argc);
 
-	void *hstack = mmap(NULL, HOST_TRAMP_STACK_SIZE,
-	    PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-	if (hstack == MAP_FAILED) {
-		perror("mmap host stack");
+	void *slab = mmap(NULL, HOST_SLAB_SIZE, PROT_READ | PROT_WRITE,
+	    MAP_PRIVATE | MAP_ANON | (int)DFLY_MAP_SIZEALIGN, -1, 0);
+	if (slab == MAP_FAILED) {
+		perror("mmap host slab");
 		return 1;
 	}
-	struct host_tls *htls = calloc(1, sizeof(*htls));
-	htls->host_stack_top = (uint64_t)(uintptr_t)hstack + HOST_TRAMP_STACK_SIZE;
+	struct host_tls *htls = (struct host_tls *)slab;
+	memset(htls, 0, sizeof(*htls));
+	htls->host_stack_top = (uint64_t)(uintptr_t)slab + HOST_SLAB_SIZE;
 	htls->in_translator = 0;
 	htls->guest_ss_flags = 2; /* L_SS_DISABLE */
 
-	void *sigstk = mmap(NULL, 16384, PROT_READ | PROT_WRITE,
-	    MAP_PRIVATE | MAP_ANON, -1, 0);
-	if (sigstk == MAP_FAILED) {
-		perror("mmap host sigaltstack");
-		return 1;
-	}
 	stack_t host_ss;
 	memset(&host_ss, 0, sizeof(host_ss));
-	host_ss.ss_sp = sigstk;
-	host_ss.ss_size = 16384;
+	host_ss.ss_sp = (char *)slab + HOST_SIGALT_OFF;
+	host_ss.ss_size = HOST_SIGALT_SIZE;
 	host_ss.ss_flags = 0;
 	if (sigaltstack(&host_ss, NULL) != 0) {
 		perror("sigaltstack");
-		return 1;
-	}
-
-	if (dfly_set_tls_area(1, htls, -1) != 0) {
-		fprintf(stderr, "dfly_set_tls_area(%%gs) failed\n");
 		return 1;
 	}
 
@@ -844,10 +838,22 @@ main(int argc, char **argv, char **envp)
 	struct sud_config cfg;
 	memset(&cfg, 0, sizeof(cfg));
 	cfg.handler_rip = (uint64_t)(uintptr_t)sud_trampoline;
-	cfg.stack_offset = offsetof(struct host_tls, host_stack_top);
-	cfg.selector_offset = offsetof(struct host_tls, in_translator);
-	cfg.flags = SUD_FLAG_CHECK_GS_SELECTOR | SUD_FLAG_INHERIT_FORK |
-	    SUD_FLAG_EXCLUDE_RANGES;
+	cfg.fallback_stack = htls->host_stack_top;
+	if (ver >= 3) {
+		g_sud_per_lwp_stack = 1;
+		cfg.flags = SUD_FLAG_PER_LWP_STACK | SUD_FLAG_INHERIT_FORK |
+		    SUD_FLAG_EXCLUDE_RANGES;
+	} else {
+		g_sud_per_lwp_stack = 0;
+		if (dfly_set_tls_area(1, htls, -1) != 0) {
+			fprintf(stderr, "dfly_set_tls_area(%%gs) failed\n");
+			return 1;
+		}
+		cfg.stack_offset = offsetof(struct host_tls, host_stack_top);
+		cfg.selector_offset = offsetof(struct host_tls, in_translator);
+		cfg.flags = SUD_FLAG_CHECK_GS_SELECTOR |
+		    SUD_FLAG_INHERIT_FORK | SUD_FLAG_EXCLUDE_RANGES;
+	}
 	cfg.nranges = 1;
 	cfg.ranges[0].start = 0x40000000ULL;
 	cfg.ranges[0].end = page_up((uint64_t)(uintptr_t)_end);

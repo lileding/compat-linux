@@ -18,10 +18,14 @@
 
 static volatile int g_dispatched_calls = 0;
 static struct sud_uframe g_last_frame;
+static volatile uint64_t g_last_host_sp = 0;
 
 static void
 __attribute__((used)) test_handler(struct sud_uframe *uf)
 {
+	uint64_t sp;
+	__asm__ __volatile__("movq %%rsp, %0" : "=r"(sp));
+	g_last_host_sp = sp;
 	g_dispatched_calls++;
 	g_last_frame = *uf;
 	/* Simulate Linux syscall return: echo back sum of arg0..arg5 + rax */
@@ -329,6 +333,145 @@ run_v2_tests(int fd)
 	munmap(page_b, 4096);
 }
 
+static inline uint64_t
+read_gs_30(void)
+{
+	uint64_t v;
+	__asm__ __volatile__("movq %%gs:0x30, %0" : "=r"(v));
+	return v;
+}
+
+struct v3_worker_arg {
+	int		fd;
+	uint64_t	(*guest_fn)(void);
+	uint64_t	magic;
+	int		do_fork;
+	uint64_t	stack_lo;
+	uint64_t	stack_hi;
+	int		ok;
+};
+
+static void *
+v3_worker(void *arg)
+{
+	struct v3_worker_arg *a = (struct v3_worker_arg *)arg;
+	uint8_t *wstk = mmap(NULL, 65536, PROT_READ | PROT_WRITE,
+	    MAP_PRIVATE | MAP_ANON, -1, 0);
+	assert(wstk != MAP_FAILED);
+	a->stack_lo = (uint64_t)(uintptr_t)wstk;
+	a->stack_hi = a->stack_lo + 65536;
+	uint64_t stop = a->stack_hi;
+
+	assert(ioctl(a->fd, SUD_IOC_SET_STACK, &stop) == 0);
+
+	uint64_t teb[8];
+	memset(teb, 0, sizeof(teb));
+	teb[6] = a->magic;
+	assert(dfly_set_tls_area(1, teb, -1) == 0);
+	assert(read_gs_30() == a->magic);
+
+	uint64_t r = a->guest_fn();
+	assert(r == 63);
+	assert(read_gs_30() == a->magic);
+
+	if (a->do_fork) {
+		pid_t cpid = fork();
+		assert(cpid >= 0);
+		if (cpid == 0) {
+			g_last_host_sp = 0;
+			uint64_t cr = a->guest_fn();
+			if (cr != 63)
+				_exit(11);
+			if (read_gs_30() != a->magic)
+				_exit(12);
+			if (g_last_host_sp < a->stack_lo ||
+			    g_last_host_sp >= a->stack_hi)
+				_exit(13);
+			_exit(0);
+		}
+		int st = 0;
+		assert(waitpid(cpid, &st, 0) == cpid);
+		assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+	}
+
+	assert(read_gs_30() == a->magic);
+	a->ok = 1;
+	/* Intentionally exit via pthread_exit without clearing stack to test
+	 * automatic SYS_extexit cleanup in sud.ko. */
+	pthread_exit(NULL);
+}
+
+static void
+run_v3_tests(int fd, uint8_t *guest_page, uint8_t *hstack)
+{
+	typedef uint64_t (*guest_fn_t)(void);
+	guest_fn_t gfn = (guest_fn_t)guest_page;
+
+	/* v3a: SUD_FLAG_PER_LWP_STACK preserves hardware %gs:0x30 TEB */
+	struct sud_config cfg;
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.handler_rip = (uint64_t)(uintptr_t)test_trampoline;
+	cfg.fallback_stack = (uint64_t)(uintptr_t)hstack + 65536;
+	cfg.flags = SUD_FLAG_PER_LWP_STACK | SUD_FLAG_INHERIT_FORK |
+	    SUD_FLAG_EXCLUDE_RANGES;
+	cfg.nranges = 1;
+	cfg.ranges[0].start = (uint64_t)(uintptr_t)hstack; /* dummy; use include */
+	cfg.ranges[0].end = (uint64_t)(uintptr_t)hstack + 65536;
+	cfg.flags = SUD_FLAG_PER_LWP_STACK | SUD_FLAG_INHERIT_FORK;
+	cfg.ranges[0].start = (uint64_t)(uintptr_t)guest_page;
+	cfg.ranges[0].end = (uint64_t)(uintptr_t)guest_page + 4096;
+
+	if (ioctl(fd, SUD_IOC_ENABLE, &cfg) != 0) {
+		perror("v3 SUD_IOC_ENABLE");
+		abort();
+	}
+
+	uint64_t teb[8];
+	memset(teb, 0, sizeof(teb));
+	teb[6] = 0xDEADBEEFCAFEBABEULL;
+	assert(dfly_set_tls_area(1, teb, -1) == 0);
+	assert(read_gs_30() == 0xDEADBEEFCAFEBABEULL);
+
+	g_dispatched_calls = 0;
+	uint64_t res = gfn();
+	assert(g_dispatched_calls == 1);
+	assert(res == 63);
+	assert(read_gs_30() == 0xDEADBEEFCAFEBABEULL);
+	printf("[test_sud] v3a SUD_FLAG_PER_LWP_STACK & %%gs:0x30 OK\n");
+
+	/* v3b: 2 pthreads with distinct SUD_IOC_SET_STACK + %gs TEB + extexit cleanup */
+	struct v3_worker_arg wa, wb;
+	memset(&wa, 0, sizeof(wa));
+	wa.fd = fd; wa.guest_fn = gfn; wa.magic = 0x1111222233334444ULL;
+	memset(&wb, 0, sizeof(wb));
+	wb.fd = fd; wb.guest_fn = gfn; wb.magic = 0x5555666677778888ULL;
+	pthread_t tha, thb;
+	assert(pthread_create(&tha, NULL, v3_worker, &wa) == 0);
+	assert(pthread_create(&thb, NULL, v3_worker, &wb) == 0);
+	assert(pthread_join(tha, NULL) == 0);
+	assert(pthread_join(thb, NULL) == 0);
+	assert(wa.ok == 1 && wb.ok == 1);
+	assert(read_gs_30() == 0xDEADBEEFCAFEBABEULL);
+	printf("[test_sud] v3b per-LWP stack & %%gs isolation + extexit OK\n");
+
+	/* v3c: fork() from a worker thread inherits that worker's stack as fallback */
+	struct v3_worker_arg wf;
+	memset(&wf, 0, sizeof(wf));
+	wf.fd = fd; wf.guest_fn = gfn; wf.magic = 0x9999AAAABBBBCCCCULL;
+	wf.do_fork = 1;
+	pthread_t thf;
+	assert(pthread_create(&thf, NULL, v3_worker, &wf) == 0);
+	assert(pthread_join(thf, NULL) == 0);
+	assert(wf.ok == 1);
+	printf("[test_sud] v3c fork from worker inherits per-LWP stack OK\n");
+
+	if (ioctl(fd, SUD_IOC_DISABLE) != 0) {
+		perror("v3 SUD_IOC_DISABLE");
+		abort();
+	}
+	dfly_set_tls_area(1, NULL, 0);
+}
+
 int
 main(void)
 {
@@ -427,6 +570,11 @@ main(void)
 		run_v2_tests(fd);
 	} else {
 		printf("[test_sud] v2 tests skipped (loaded sud version=%u)\n", ver);
+	}
+	if (ver >= 3) {
+		run_v3_tests(fd, guest_page, hstack);
+	} else {
+		printf("[test_sud] v3 tests skipped (loaded sud version=%u)\n", ver);
 	}
 
 	close(fd);

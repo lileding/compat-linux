@@ -61,30 +61,23 @@ handle_prctl(uint64_t opt, uint64_t arg2, uint64_t arg3, uint64_t arg4,
 		k_strlcpy((char *)(uintptr_t)arg2, "antigravity", 16);
 		return 0;
 	case L_PR_SET_SYSCALL_USER_DISPATCH: {
+		struct host_tls *htls = cur_htls();
 		if (arg2 == L_PR_SYS_DISPATCH_OFF) {
 			if (arg3 != 0 || arg4 != 0 || arg5 != 0)
 				return -L_EINVAL;
-			uint64_t z64 = 0;
-			uint32_t z32 = 0;
-			__asm__ __volatile__(
-			    "movl %0, %%gs:96\n\t"
-			    "movq %1, %%gs:72\n\t"
-			    "movq %1, %%gs:80\n\t"
-			    "movq %1, %%gs:88\n\t"
-			    : : "r"(z32), "r"(z64) : "memory");
+			htls->sud_enabled = 0;
+			htls->sud_off = 0;
+			htls->sud_len = 0;
+			htls->sud_selector = 0;
 			return 0;
 		}
 		if (arg2 == L_PR_SYS_DISPATCH_ON) {
 			if (arg4 > 0 && arg3 + arg4 < arg3)
 				return -L_EINVAL;
-			uint32_t one = 1;
-			__asm__ __volatile__(
-			    "movq %0, %%gs:72\n\t"
-			    "movq %1, %%gs:80\n\t"
-			    "movq %2, %%gs:88\n\t"
-			    "movl %3, %%gs:96\n\t"
-			    : : "r"(arg3), "r"(arg4), "r"(arg5), "r"(one)
-			    : "memory");
+			htls->sud_off = arg3;
+			htls->sud_len = arg4;
+			htls->sud_selector = arg5;
+			htls->sud_enabled = 1;
 			return 0;
 		}
 		return -L_EINVAL;
@@ -258,18 +251,38 @@ handle_futex(uint64_t uaddr, uint64_t op, uint64_t val, uint64_t timeout_ptr,
 }
 
 static void
+sud_register_lwp_stack(uint64_t stack_top)
+{
+	int64_t fd = dfly_syscall3(DFLY_SYS_open,
+	    (uint64_t)(uintptr_t)"/dev/sud",
+	    DFLY_O_RDWR | DFLY_O_CLOEXEC, 0);
+	if (fd >= 0) {
+		dfly_syscall3(DFLY_SYS_ioctl, (uint64_t)fd,
+		    DFLY_SUD_IOC_SET_STACK, (uint64_t)(uintptr_t)&stack_top);
+		dfly_syscall1(DFLY_SYS_close, (uint64_t)fd);
+	}
+}
+
+static void
 clone_child_entry(void *arg)
 {
 	struct clone_boot_ctx *ctx = (struct clone_boot_ctx *)arg;
 	struct host_tls *htls = ctx->htls;
 
 	htls->in_translator = 1;
-	dfly_set_tls_area(1, htls, -1);
+	if (g_sud_per_lwp_stack) {
+		sud_register_lwp_stack(htls->host_stack_top);
+		if (htls->guest_gsbase != 0)
+			dfly_set_tls_area(1,
+			    (void *)(uintptr_t)htls->guest_gsbase, -1);
+	} else {
+		dfly_set_tls_area(1, htls, -1);
+	}
 	{
 		struct dfly_stack_t hss;
 		k_bzero(&hss, sizeof(hss));
-		hss.ss_sp = (void *)((uintptr_t)htls + 4096ULL);
-		hss.ss_size = 16384ULL;
+		hss.ss_sp = (void *)((uintptr_t)htls + HOST_SIGALT_OFF);
+		hss.ss_size = HOST_SIGALT_SIZE;
 		hss.ss_flags = 0;
 		dfly_syscall2(DFLY_SYS_sigaltstack, (uint64_t)(uintptr_t)&hss, 0);
 	}
@@ -309,14 +322,14 @@ handle_process_fork(struct sud_uframe *uf, uint64_t flags, uint64_t child_stack,
 		uf->rsp = child_stack;
 	if ((flags & L_CLONE_SETTLS) && newtls != 0) {
 		dfly_set_tls_area(0, (void *)(uintptr_t)newtls, -1);
-		__asm__ __volatile__("movq %0, %%gs:16" : : "r"(newtls));
+		cur_htls()->guest_fsbase = newtls;
 	}
 	if ((flags & L_CLONE_CHILD_SETTID) && child_tid != 0) {
 		int32_t cpid = (int32_t)dfly_syscall0(DFLY_SYS_getpid);
 		*(int32_t *)(uintptr_t)child_tid = cpid;
 	}
 	if (flags & L_CLONE_CHILD_CLEARTID) {
-		__asm__ __volatile__("movq %0, %%gs:32" : : "r"(child_tid));
+		cur_htls()->clear_child_tid = child_tid;
 	}
 	return 0;
 }
@@ -751,15 +764,20 @@ handle_clone_common(struct sud_uframe *uf, uint64_t flags, uint64_t child_stack,
 		return pid;
 	}
 
-	int64_t slab = dfly_syscall7(DFLY_SYS_mmap, 0, 65536ULL, 0x3 /* RW */,
-	    DFLY_MAP_PRIVATE | DFLY_MAP_ANON, (uint64_t)-1, 0, 0);
+	int64_t slab = dfly_syscall7(DFLY_SYS_mmap, 0, HOST_SLAB_SIZE,
+	    0x3 /* RW */,
+	    DFLY_MAP_PRIVATE | DFLY_MAP_ANON | DFLY_MAP_SIZEALIGN,
+	    (uint64_t)-1, 0, 0);
 	if (slab < 0)
 		return bsd_neg_to_linux(slab);
 
+	struct host_tls *parent_htls = cur_htls();
 	struct host_tls *htls = (struct host_tls *)(uintptr_t)slab;
 	k_bzero(htls, sizeof(*htls));
-	htls->host_stack_top = (uint64_t)slab + 65536ULL;
+	htls->host_stack_top = (uint64_t)slab + HOST_SLAB_SIZE;
 	htls->in_translator = 1;
+	htls->guest_fsbase = parent_htls->guest_fsbase;
+	htls->guest_gsbase = parent_htls->guest_gsbase;
 	htls->guest_ss_flags = L_SS_DISABLE;
 
 	struct clone_boot_ctx *ctx =
@@ -786,7 +804,7 @@ handle_clone_common(struct sud_uframe *uf, uint64_t flags, uint64_t child_stack,
 	int64_t r = dfly_syscall1(DFLY_SYS_lwp_create,
 	    (uint64_t)(uintptr_t)&params);
 	if (r < 0) {
-		dfly_syscall2(DFLY_SYS_munmap, (uint64_t)slab, 65536ULL);
+		dfly_syscall2(DFLY_SYS_munmap, (uint64_t)slab, HOST_SLAB_SIZE);
 		return bsd_neg_to_linux(r);
 	}
 	return (int64_t)new_tid;

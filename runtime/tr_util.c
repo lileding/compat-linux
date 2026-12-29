@@ -360,6 +360,8 @@ shm_unlock(void)
 	__atomic_clear(&g_shm_lock, __ATOMIC_RELEASE);
 }
 
+int g_sud_per_lwp_stack = 0;
+
 int64_t
 handle_mmap(uint64_t addr, uint64_t len, uint64_t prot, uint64_t lflags,
     int64_t fd, uint64_t off)
@@ -373,15 +375,33 @@ handle_mmap(uint64_t addr, uint64_t len, uint64_t prot, uint64_t lflags,
 		dflags |= DFLY_MAP_SHARED;
 	if (lflags & L_MAP_PRIVATE)
 		dflags |= DFLY_MAP_PRIVATE;
-	if (lflags & (L_MAP_FIXED | L_MAP_FIXED_NOREPLACE))
+	if (lflags & L_MAP_FIXED_NOREPLACE) {
+		if ((addr & 4095ULL) != 0)
+			return -L_EINVAL;
+		if (addr == 0)
+			return -L_EEXIST;
+		dflags |= DFLY_MAP_TRYFIXED;
+	} else if (lflags & L_MAP_FIXED) {
 		dflags |= DFLY_MAP_FIXED;
+	}
 	if (lflags & L_MAP_ANONYMOUS) {
 		dflags |= DFLY_MAP_ANON;
 		fd = -1;
 	}
 
+	if (prot & 0x6ULL) /* x86_64 Linux: PROT_WRITE/PROT_EXEC imply PROT_READ */
+		prot |= 0x1ULL;
+
 	int64_t r = dfly_syscall7(DFLY_SYS_mmap, addr, len, prot, dflags,
 	    (uint64_t)fd, 0, off);
+	if (lflags & L_MAP_FIXED_NOREPLACE) {
+		if (r == -12) /* DragonFly ENOMEM (KERN_NO_SPACE) */
+			return -L_EEXIST;
+		if (r >= 0 && (uint64_t)r != addr) {
+			dfly_syscall2(DFLY_SYS_munmap, (uint64_t)r, len);
+			return -L_EEXIST;
+		}
+	}
 	if (r >= 0 && (lflags & L_MAP_SHARED) && !(lflags & L_MAP_ANONYMOUS) &&
 	    fd >= 0) {
 		uint64_t pg_len = (len + 4095ULL) & ~4095ULL;
@@ -796,35 +816,35 @@ handle_sysinfo(uint64_t ptr)
 int64_t
 handle_arch_prctl(uint64_t code, uint64_t addr)
 {
-	struct host_tls *htls;
-	__asm__ __volatile__("movq %%gs:0, %0" : "=r"(htls));
+	struct host_tls *htls = cur_htls();
 
 	switch (code) {
 	case L_ARCH_SET_FS: {
 		int64_t r = dfly_set_tls_area(0, (void *)(uintptr_t)addr, -1);
-		if (r == 0 && htls != NULL) {
-			__asm__ __volatile__("movq %0, %%gs:16"
-			    : : "r"(addr));
-		}
+		if (r == 0)
+			htls->guest_fsbase = addr;
 		return bsd_neg_to_linux(r);
 	}
 	case L_ARCH_GET_FS: {
 		if (addr == 0)
 			return -L_EFAULT;
-		uint64_t v = 0;
-		__asm__ __volatile__("movq %%gs:16, %0" : "=r"(v));
-		*(uint64_t *)(uintptr_t)addr = v;
+		*(uint64_t *)(uintptr_t)addr = htls->guest_fsbase;
 		return 0;
 	}
-	case L_ARCH_SET_GS:
-		__asm__ __volatile__("movq %0, %%gs:24" : : "r"(addr));
+	case L_ARCH_SET_GS: {
+		if (g_sud_per_lwp_stack) {
+			int64_t r = dfly_set_tls_area(1,
+			    (void *)(uintptr_t)addr, -1);
+			if (r != 0)
+				return bsd_neg_to_linux(r);
+		}
+		htls->guest_gsbase = addr;
 		return 0;
+	}
 	case L_ARCH_GET_GS: {
 		if (addr == 0)
 			return -L_EFAULT;
-		uint64_t v = 0;
-		__asm__ __volatile__("movq %%gs:24, %0" : "=r"(v));
-		*(uint64_t *)(uintptr_t)addr = v;
+		*(uint64_t *)(uintptr_t)addr = htls->guest_gsbase;
 		return 0;
 	}
 	default:

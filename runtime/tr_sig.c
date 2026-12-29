@@ -4,59 +4,50 @@ static struct linux_sigaction g_sigactions[65];
 
 static inline uint8_t gs_read_u8_8(void)
 {
-	uint8_t v;
-	__asm__ __volatile__("movb %%gs:8, %0" : "=q"(v));
-	return v;
+	return cur_htls()->in_translator;
 }
 
 static inline void gs_write_u8_8(uint8_t v)
 {
-	__asm__ __volatile__("movb %0, %%gs:8" : : "q"(v) : "memory");
+	cur_htls()->in_translator = v;
 }
 
 static inline uint64_t gs_read_u64(uint32_t off)
 {
-	uint64_t v = 0;
-	if (off == 40)
-		__asm__ __volatile__("movq %%gs:40, %0" : "=r"(v));
-	else if (off == 48)
-		__asm__ __volatile__("movq %%gs:48, %0" : "=r"(v));
-	else if (off == 56)
-		__asm__ __volatile__("movq %%gs:56, %0" : "=r"(v));
-	return v;
+	struct host_tls *h = cur_htls();
+	if (off == 40) return h->pending_sigs;
+	if (off == 48) return h->guest_ss_sp;
+	if (off == 56) return h->guest_ss_size;
+	return 0;
 }
 
 static inline void gs_write_u64(uint32_t off, uint64_t v)
 {
-	if (off == 40)
-		__asm__ __volatile__("movq %0, %%gs:40" : : "r"(v) : "memory");
-	else if (off == 48)
-		__asm__ __volatile__("movq %0, %%gs:48" : : "r"(v) : "memory");
-	else if (off == 56)
-		__asm__ __volatile__("movq %0, %%gs:56" : : "r"(v) : "memory");
+	struct host_tls *h = cur_htls();
+	if (off == 40) h->pending_sigs = v;
+	else if (off == 48) h->guest_ss_sp = v;
+	else if (off == 56) h->guest_ss_size = v;
 }
 
 static inline int32_t gs_read_i32_64(void)
 {
-	int32_t v;
-	__asm__ __volatile__("movl %%gs:64, %0" : "=r"(v));
-	return v;
+	return cur_htls()->guest_ss_flags;
 }
 
 static inline void gs_write_i32_64(int32_t v)
 {
-	__asm__ __volatile__("movl %0, %%gs:64" : : "r"(v) : "memory");
+	cur_htls()->guest_ss_flags = v;
 }
 
 static inline void gs_or_pending(uint64_t bit)
 {
-	__asm__ __volatile__("lock orq %0, %%gs:40" : : "r"(bit) : "cc", "memory");
+	__atomic_fetch_or(&cur_htls()->pending_sigs, bit, __ATOMIC_SEQ_CST);
 }
 
 static inline uint64_t gs_xchg_pending(uint64_t val)
 {
-	__asm__ __volatile__("xchgq %0, %%gs:40" : "+r"(val) : : "memory");
-	return val;
+	return __atomic_exchange_n(&cur_htls()->pending_sigs, val,
+	    __ATOMIC_SEQ_CST);
 }
 
 void

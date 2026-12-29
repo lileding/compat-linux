@@ -14,6 +14,8 @@ STAGING = os.path.join(BUILD, "xchg-staging")
 XCHG_IMG = os.path.join(BUILD, "xchg.img")
 AGY_IMG = os.path.join(BUILD, "agy.img")
 AGY_GLIBC_IMG = os.path.join(BUILD, "agy-glibc.img")
+WINE_IMG = "/tmp/compat-linux-wine-root.img"
+WINE_STAGE = "/tmp/compat-linux-wine-stage"
 PID_FILE = os.path.join(BUILD, "vkernel.pid")
 VKERNEL = os.environ.get("VKERNEL", "/var/vkernel/boot/kernel/kernel")
 ROOTIMG = os.environ.get("ROOTIMG", "/var/vkernel/rootimg.01")
@@ -43,8 +45,12 @@ echo "=== [vk] compat-linux linux_proc_test ==="
 /mnt/compat-linux /mnt/linux_proc_test
 echo "=== [vk] compat-linux linux_sig_test ==="
 /mnt/compat-linux /mnt/linux_sig_test
-echo "=== [vk] compat-linux dynamic linux_dash (glibc 2.36) ==="
-COMPAT_LINUX_ROOT=/mnt/linuxroot /mnt/compat-linux /mnt/linux_dash -c 'echo DYN_DASH_OK pid=$$ host=$(uname -s)'
+echo "=== [vk] compat-linux linux_gs_test --hw-gs ==="
+/mnt/compat-linux /mnt/linux_gs_test --hw-gs
+if [ -x /mnt/linux_dash ]; then
+	echo "=== [vk] compat-linux dynamic linux_dash (glibc 2.36) ==="
+	COMPAT_LINUX_ROOT=/mnt/linuxroot /mnt/compat-linux /mnt/linux_dash -c 'echo DYN_DASH_OK pid=$$ host=$(uname -s)'
+fi
 umount /tmp
 echo "=== [vk] kldunload sud ==="
 kldunload sud
@@ -83,6 +89,60 @@ kldunload sud 2>/dev/null
 echo "VKERNEL_AGY_RUN_DONE"
 """
 
+
+RUN_WINE_SH = """#!/bin/sh
+set +e
+echo "=== [vk-wine] uname ==="
+uname -a
+ifconfig lo0 inet 127.0.0.1 up
+mount_tmpfs tmpfs /tmp
+echo "=== [vk-wine] kldload sud.ko ==="
+kldload /mnt/sud.ko
+kldstat
+echo "=== [vk-wine] mount wine rootfs ==="
+mkdir -p /tmp/wineroot
+mount -t ufs -o ro /dev/vkd2 /tmp/wineroot
+mount_tmpfs -s 1024m tmpfs /tmp/wineroot/tmp
+chmod 1777 /tmp/wineroot/tmp
+mkdir -p /tmp/wineroot/tmp/wtest /tmp/wineroot/tmp/xdg
+chmod 0700 /tmp/wineroot/tmp/wtest /tmp/wineroot/tmp/xdg
+echo "=== [vk-wine] wine64 --version ==="
+env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/tmp \
+	/mnt/compat-linux -C /tmp/wineroot /usr/lib/wine/wine64 --version
+echo "=== [vk-wine] wine64 wineboot --init ==="
+date
+env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/tmp \
+	WINEARCH=win64 WINEPREFIX=/tmp/wtest XDG_RUNTIME_DIR=/tmp/xdg \
+	WINEDLLOVERRIDES="mscoree,mshtml=" WINEDEBUG=-all \
+	/mnt/compat-linux -C /tmp/wineroot /usr/lib/wine/wine64 wineboot --init >/tmp/wboot.out 2>/tmp/wboot.err
+brc=$?
+date
+echo "WINEBOOT_RC=$brc system32=$(ls /tmp/wineroot/tmp/wtest/drive_c/windows/system32 2>/dev/null | wc -l)"
+df -h /tmp/wineroot/tmp
+tail -n 20 /tmp/wboot.err
+echo "=== [vk-wine] wine64 cmd.exe /c echo WINE_OK ==="
+env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/tmp \
+	WINEARCH=win64 WINEPREFIX=/tmp/wtest XDG_RUNTIME_DIR=/tmp/xdg \
+	WINEDLLOVERRIDES="mscoree,mshtml=" WINEDEBUG=-all \
+	/mnt/compat-linux -C /tmp/wineroot /usr/lib/wine/wine64 cmd.exe /c echo WINE_OK >/tmp/wine.out 2>/tmp/wine.err
+rc=$?
+echo "WINE_CMD_RC=$rc"
+echo "--- wine.out ---"
+cat /tmp/wine.out
+echo "--- wine.err ---"
+tail -n 40 /tmp/wine.err
+echo "=== [vk-wine] cleanup ==="
+env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/tmp WINEPREFIX=/tmp/wtest \
+	/mnt/compat-linux -C /tmp/wineroot /usr/lib/wine/wineserver64 -k >/dev/null 2>&1 || true
+sleep 1
+killall -9 wineserver64 wine64 compat-linux >/dev/null 2>&1 || true
+umount /tmp/wineroot/tmp 2>/dev/null
+umount /tmp/wineroot 2>/dev/null
+umount /tmp 2>/dev/null
+kldunload sud
+kldstat
+echo "VKERNEL_WINE_TEST_DONE"
+"""
 
 RUN_BINMISC_SH = """#!/bin/sh
 set -eu
@@ -255,7 +315,62 @@ def stage_binmisc_helpers():
     os.remove(helper_c)
 
 
-def stage_image(agy_mode, agy_args="--help", agy_img_path=AGY_IMG, binmisc_mode=False):
+def stage_wine_image(rebuild=False):
+    if os.path.exists(WINE_IMG) and not rebuild:
+        return
+    trixie = os.path.join(BUILD, "trixie-root")
+    if not os.path.isdir(trixie):
+        raise FileNotFoundError(f"Missing trixie-root: {trixie}")
+    if os.path.exists(WINE_STAGE):
+        shutil.rmtree(WINE_STAGE)
+    if os.path.exists(WINE_IMG):
+        os.remove(WINE_IMG)
+
+    exclude_rel = {
+        os.path.join("var", "cache"),
+        os.path.join("var", "lib", "apt"),
+        os.path.join("usr", "lib", "jvm"),
+        os.path.join("usr", "lib", "rustlib"),
+        os.path.join("usr", "lib", "go-1.24"),
+        os.path.join("usr", "lib", "postgresql"),
+        os.path.join("usr", "lib", "gcc"),
+        os.path.join("usr", "share", "doc"),
+        "tmp",
+    }
+    lib_dir = os.path.join("usr", "lib", "x86_64-linux-gnu")
+
+    def ignore_fn(dirpath, names):
+        rel = os.path.relpath(dirpath, trixie)
+        if rel == ".":
+            rel = ""
+        ignored = []
+        for n in names:
+            r = os.path.join(rel, n) if rel else n
+            if r in exclude_rel:
+                ignored.append(n)
+            elif rel == lib_dir and (
+                n.startswith("librustc_driver")
+                or n.startswith("libnode")
+                or n.startswith("libLLVM")
+                or n.startswith("libvulkan_")
+            ):
+                ignored.append(n)
+        return ignored
+
+    makefs_bin = shutil.which("makefs") or "/usr/sbin/makefs"
+    try:
+        shutil.copytree(trixie, WINE_STAGE, symlinks=True, ignore=ignore_fn)
+        os.makedirs(os.path.join(WINE_STAGE, "tmp"), mode=0o1777, exist_ok=True)
+        subprocess.run(
+            [makefs_bin, "-t", "ffs", "-s", "2400m", WINE_IMG, WINE_STAGE],
+            check=True,
+        )
+    finally:
+        if os.path.exists(WINE_STAGE):
+            shutil.rmtree(WINE_STAGE)
+
+
+def stage_image(agy_mode, agy_args="--help", agy_img_path=AGY_IMG, binmisc_mode=False, wine_mode=False):
     if os.path.exists(STAGING):
         shutil.rmtree(STAGING)
     os.makedirs(STAGING, exist_ok=True)
@@ -269,6 +384,7 @@ def stage_image(agy_mode, agy_args="--help", agy_img_path=AGY_IMG, binmisc_mode=
         (os.path.join(BUILD, "linux_net_test"), "linux_net_test"),
         (os.path.join(BUILD, "linux_proc_test"), "linux_proc_test"),
         (os.path.join(BUILD, "linux_sig_test"), "linux_sig_test"),
+        (os.path.join(BUILD, "linux_gs_test"), "linux_gs_test"),
     ]:
         if not os.path.exists(src):
             raise FileNotFoundError(f"Missing staged artifact: {src}")
@@ -276,7 +392,7 @@ def stage_image(agy_mode, agy_args="--help", agy_img_path=AGY_IMG, binmisc_mode=
 
     if binmisc_mode:
         stage_binmisc_helpers()
-    else:
+    elif not wine_mode:
         linux_dash = os.path.join(BUILD, "linux_dash")
         if os.path.exists(linux_dash):
             shutil.copy2(linux_dash, os.path.join(STAGING, "linux_dash"))
@@ -285,7 +401,9 @@ def stage_image(agy_mode, agy_args="--help", agy_img_path=AGY_IMG, binmisc_mode=
             shutil.copytree(linuxroot, os.path.join(STAGING, "linuxroot"), symlinks=True)
 
     run_sh = os.path.join(STAGING, "run_tests.sh")
-    if binmisc_mode:
+    if wine_mode:
+        script = RUN_WINE_SH
+    elif binmisc_mode:
         script = RUN_BINMISC_SH
     elif agy_mode:
         script = RUN_AGY_SH.replace("{AGY_ARGS}", agy_args)
@@ -331,12 +449,16 @@ def main():
     parser.add_argument("--agy", action="store_true")
     parser.add_argument("--agy-glibc", action="store_true")
     parser.add_argument("--binmisc", action="store_true")
+    parser.add_argument("--wine", action="store_true")
+    parser.add_argument("--rebuild-wine", action="store_true")
     parser.add_argument("--agy-args", default="--help")
     args = parser.parse_args()
 
     agy_any = args.agy or args.agy_glibc
     agy_img_path = AGY_GLIBC_IMG if args.agy_glibc else AGY_IMG
-    stage_image(agy_any, args.agy_args, agy_img_path, binmisc_mode=args.binmisc)
+    if args.wine:
+        stage_wine_image(rebuild=args.rebuild_wine)
+    stage_image(agy_any, args.agy_args, agy_img_path, binmisc_mode=args.binmisc, wine_mode=args.wine)
     if os.path.exists(PID_FILE):
         try:
             os.remove(PID_FILE)
@@ -350,15 +472,17 @@ def main():
         "-U",
         "-s",
         "-m",
-        "2048m" if agy_any else "512m",
+        "2048m" if (agy_any or args.wine) else "512m",
         "-n",
-        "1",
+        "2" if args.wine else "1",
         "-R",
         ROOTIMG,
         "-r",
         XCHG_IMG,
     ]
-    if agy_any:
+    if args.wine:
+        cmd.extend(["-r", WINE_IMG])
+    elif agy_any:
         cmd.extend(["-r", agy_img_path])
     cmd.extend(["-p", PID_FILE])
 
@@ -376,7 +500,7 @@ def main():
     state = "wait_shell_prompt"
     start_ts = time.monotonic()
     boot_deadline = start_ts + 45.0
-    overall_deadline = start_ts + (90.0 if agy_any else 60.0)
+    overall_deadline = start_ts + (150.0 if args.wine else (90.0 if agy_any else 60.0))
     cmd_sent_ts = None
 
     try:
@@ -459,6 +583,18 @@ def main():
 
     os.close(master_fd)
     combined = "".join(full_log)
+    if args.wine:
+        normalized = combined.replace("\r", "")
+        if (
+            "VKERNEL_WINE_TEST_DONE" in normalized
+            and "WINE_CMD_RC=0" in normalized
+            and "--- wine.out ---\nWINE_OK" in normalized
+            and "VKERNEL_TEST_RC=0" in normalized
+        ):
+            print("\n[run_vkernel_test] WINE SUCCESS")
+            return 0
+        print("\n[run_vkernel_test] FAILED: wine64 test did not pass", file=sys.stderr)
+        return 1
     if agy_any:
         if "VKERNEL_AGY_RUN_DONE" in combined:
             print("\n[run_vkernel_test] AGY TRACE CAPTURED")

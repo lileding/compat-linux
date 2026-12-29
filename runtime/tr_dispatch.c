@@ -52,15 +52,12 @@ sud_handle_syscall(struct sud_uframe *uf)
 	int unimpl = 0;
 	int skip_rax_write = 0;
 
-	uint32_t sud_en = 0;
-	__asm__ __volatile__("movl %%gs:96, %0" : "=r"(sud_en));
-	if (__builtin_expect(sud_en != 0 && nr != L_SYS_rt_sigreturn, 0)) {
-		uint64_t sud_off = 0, sud_len = 0, sud_sel = 0;
-		__asm__ __volatile__(
-		    "movq %%gs:72, %0\n\t"
-		    "movq %%gs:80, %1\n\t"
-		    "movq %%gs:88, %2\n\t"
-		    : "=r"(sud_off), "=r"(sud_len), "=r"(sud_sel));
+	struct host_tls *htls = cur_htls();
+	if (__builtin_expect(htls->sud_enabled != 0 &&
+	    nr != L_SYS_rt_sigreturn, 0)) {
+		uint64_t sud_off = htls->sud_off;
+		uint64_t sud_len = htls->sud_len;
+		uint64_t sud_sel = htls->sud_selector;
 		int exempt = (sud_len > 0 && uf->rip >= sud_off &&
 		    uf->rip < sud_off + sud_len);
 		if (!exempt) {
@@ -201,10 +198,14 @@ sud_handle_syscall(struct sud_uframe *uf)
 		ret = handle_mmap(uf->rdi, uf->rsi, uf->rdx, uf->r10,
 		    (int64_t)uf->r8, uf->r9);
 		break;
-	case L_SYS_mprotect:
+	case L_SYS_mprotect: {
+		uint64_t prot = uf->rdx;
+		if (prot & 0x6ULL) /* x86_64 Linux: PROT_WRITE/PROT_EXEC imply PROT_READ */
+			prot |= 0x1ULL;
 		ret = bsd_neg_to_linux(
-		    dfly_syscall3(DFLY_SYS_mprotect, uf->rdi, uf->rsi, uf->rdx));
+		    dfly_syscall3(DFLY_SYS_mprotect, uf->rdi, uf->rsi, prot));
 		break;
+	}
 	case L_SYS_munmap:
 		ret = handle_munmap(uf->rdi, uf->rsi);
 		break;
@@ -460,8 +461,7 @@ sud_handle_syscall(struct sud_uframe *uf)
 			fb_str(&fb, ") -> thread exit\n");
 			fb_flush(2, &fb);
 		}
-		uint64_t ctid = 0;
-		__asm__ __volatile__("movq %%gs:32, %0" : "=r"(ctid));
+		uint64_t ctid = cur_htls()->clear_child_tid;
 		if (ctid != 0) {
 			*(volatile int32_t *)(uintptr_t)ctid = 0;
 			dfly_syscall2(DFLY_SYS_umtx_wakeup, ctid, 1);
@@ -1273,7 +1273,7 @@ sud_handle_syscall(struct sud_uframe *uf)
 		ret = handle_getdents64(uf->rdi, uf->rsi, uf->rdx);
 		break;
 	case L_SYS_set_tid_address:
-		__asm__ __volatile__("movq %0, %%gs:32" : : "r"(uf->rdi));
+		cur_htls()->clear_child_tid = uf->rdi;
 		ret = dfly_syscall0(DFLY_SYS_lwp_gettid);
 		break;
 	case L_SYS_clock_gettime:

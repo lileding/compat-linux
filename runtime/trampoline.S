@@ -1,7 +1,7 @@
 /*
  * Host trampoline for SUD (Syscall User Dispatch).
- * Entered with %rdi == %rsp == (struct sud_uframe *) on 16-byte aligned host stack.
- * Uses %gs:8 for in_translator selector; never touches %fs or guest stack.
+ * Entered with %rdi == %rsp == (struct sud_uframe *) inside a 128 KB
+ * MAP_SIZEALIGN host slab. Never touches %fs, %gs, or the guest stack.
  */
 	.text
 	.globl sud_trampoline
@@ -9,19 +9,15 @@
 sud_trampoline:
 	pushq	%rdi			/* save uf pointer */
 	subq	$8, %rsp		/* keep 16-byte stack alignment */
-	movb	$1, %gs:8		/* in_translator = 1 */
+	movq	%rdi, %rax
+	andq	$-131072, %rax		/* cur_htls() */
+	movb	$1, 8(%rax)		/* htls->in_translator = 1 */
 	call	sud_handle_syscall
 	addq	$8, %rsp
 	popq	%r11			/* %r11 = struct sud_uframe *uf */
 
 .Lsud_restore_r11:
-	/* Restore guest RFLAGS on host stack before switching %rsp */
-	movq	0x48(%r11), %rax
-	pushq	%rax
-	popfq
-
-	/* Restore guest general-purpose registers */
-	movq	0x00(%r11), %rax
+	/* Restore guest general-purpose registers (except %rax, %rcx, %r11, %rsp) */
 	movq	0x08(%r11), %rdi
 	movq	0x10(%r11), %rsi
 	movq	0x18(%r11), %rdx
@@ -35,11 +31,19 @@ sud_trampoline:
 	movq	0x70(%r11), %r14
 	movq	0x78(%r11), %r15
 
-	/* Load guest return RIP into %rcx (hardware syscall clobbers %rcx/%r11) */
-	movq	0x38(%r11), %rcx
-	movq	0x40(%r11), %rsp
-	movb	$0, %gs:8		/* in_translator = 0 after all host-stack/uframe reads */
-	jmpq	*%rcx
+	/* Compute cur_htls() BEFORE popfq so guest RFLAGS is preserved */
+	movq	%r11, %rcx
+	andq	$-131072, %rcx		/* %rcx = cur_htls() */
+	pushq	0x40(%r11)		/* save guest RSP on host stack */
+	pushq	0x48(%r11)		/* guest RFLAGS */
+	popfq				/* restore guest RFLAGS */
+
+	/* None of the following instructions modify RFLAGS */
+	movq	0x00(%r11), %rax	/* guest RAX */
+	movq	0x38(%r11), %r11	/* guest RIP (syscall clobbers %rcx/%r11) */
+	movq	(%rsp), %rsp		/* switch to guest RSP */
+	movb	$0, 8(%rcx)		/* htls->in_translator = 0 */
+	jmpq	*%r11
 	.size sud_trampoline, .-sud_trampoline
 
 /*

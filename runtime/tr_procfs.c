@@ -1860,6 +1860,11 @@ try_stat_proc_virtual_nf(const char *path, struct linux_stat *ls, int nofollow)
 		path = nbuf;
 	}
 
+	if (k_streq(path, "/proc/self")) {
+		fill_vstat(ls, nofollow ? 0120777U : 0040555U, 0x70005ULL);
+		return 1;
+	}
+
 	int32_t pid = 0;
 	int is_self = 0;
 	const char *sub = NULL;
@@ -1997,6 +2002,30 @@ try_readlink_proc_virtual(const char *path, char *buf, uint64_t bufsiz,
 		}
 		return 0;
 	}
+	if (k_streq(path, "/proc/self")) {
+		int64_t self_pid = dfly_syscall0(DFLY_SYS_getpid);
+		struct fmt_buf fb;
+		fb.len = 0;
+		fb_i64(&fb, self_pid);
+		size_t n = fb.len;
+		if (n > bufsiz)
+			n = bufsiz;
+		k_memcpy(buf, fb.buf, n);
+		*out_ret = (int64_t)n;
+		return 1;
+	}
+	if (k_starts_with(path, "/proc/") && path[6] >= '0' && path[6] <= '9') {
+		const char *p = path + 6;
+		int64_t pidnum = 0;
+		while (*p >= '0' && *p <= '9') {
+			pidnum = pidnum * 10 + (int64_t)(*p - '0');
+			p++;
+		}
+		if (*p == 0 && pidnum == dfly_syscall0(DFLY_SYS_getpid)) {
+			*out_ret = -L_EINVAL;
+			return 1;
+		}
+	}
 	int32_t pid = 0;
 	int is_self = 0;
 	const char *sub = NULL;
@@ -2006,7 +2035,7 @@ try_readlink_proc_virtual(const char *path, char *buf, uint64_t bufsiz,
 	if (k_streq(sub, "exe")) {
 		char target[512];
 		target[0] = 0;
-		if (is_self) {
+		if (is_self || pid == (int32_t)dfly_syscall0(DFLY_SYS_getpid)) {
 			k_strlcpy(target, g_guest_exe_path, sizeof(target));
 		} else {
 			int mib[4] = { DFLY_CTL_KERN, DFLY_KERN_PROC,

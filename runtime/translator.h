@@ -34,6 +34,7 @@ extern uint64_t g_vdso_base;
 extern uint64_t g_vdso_size;
 extern uint64_t g_stack_lo;
 extern uint64_t g_stack_hi;
+extern int g_sud_per_lwp_stack;
 
 struct fmt_buf {
 	char buf[240];

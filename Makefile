@@ -17,7 +17,7 @@ SUD_DEP=
 
 CC?=		cc
 CFLAGS=		-O2 -Wall -Wextra -Werror $(SUD_INC)
-FREESTAND_CFLAGS= -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -mno-sse -mno-sse2 \
+FREESTAND_CFLAGS= -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -mno-sse -mno-sse2 -mno-red-zone \
 		$(SUD_INC)
 
 TR_HDRS=	$(ROOT)/runtime/dfly_syscall.h $(ROOT)/runtime/linux_abi.h $(ROOT)/runtime/translator.h $(SUD_DEP)
@@ -64,7 +64,7 @@ install: runtime
 	install -d $(DESTDIR)$(PREFIX)/bin
 	install -m 755 $(ROOT)/build/compat-linux $(DESTDIR)$(PREFIX)/bin/compat-linux
 
-tests: $(ROOT)/build/test_sud $(ROOT)/build/linux_hello $(ROOT)/build/linux_fs_test $(ROOT)/build/linux_net_test $(ROOT)/build/linux_proc_test $(ROOT)/build/linux_sig_test
+tests: $(ROOT)/build/test_sud $(ROOT)/build/linux_hello $(ROOT)/build/linux_fs_test $(ROOT)/build/linux_net_test $(ROOT)/build/linux_proc_test $(ROOT)/build/linux_sig_test $(ROOT)/build/linux_gs_test
 
 $(ROOT)/build/test_sud: $(ROOT)/tests/test_sud.c $(ROOT)/runtime/dfly_syscall.h $(SUD_DEP)
 	mkdir -p $(ROOT)/build
@@ -90,12 +90,17 @@ $(ROOT)/build/linux_sig_test: $(ROOT)/tests/linux_sig_test.c
 	mkdir -p $(ROOT)/build
 	$(CC) $(FREESTAND_CFLAGS) -nostdlib -static -Wl,-Ttext=0x400000 $(ROOT)/tests/linux_sig_test.c -o $@
 
+$(ROOT)/build/linux_gs_test: $(ROOT)/tests/linux_gs_test.c
+	mkdir -p $(ROOT)/build
+	$(CC) $(FREESTAND_CFLAGS) -nostdlib -static -Wl,-Ttext=0x400000 $(ROOT)/tests/linux_gs_test.c -o $@
+
 test: runtime tests
 	$(ROOT)/build/test_sud
 	env -i $(ROOT)/build/compat-linux $(ROOT)/build/linux_hello
 	env -i $(ROOT)/build/compat-linux $(ROOT)/build/linux_fs_test
 	env -i $(ROOT)/build/compat-linux $(ROOT)/build/linux_net_test
 	env -i $(ROOT)/build/compat-linux $(ROOT)/build/linux_sig_test
+	env -i $(ROOT)/build/compat-linux $(ROOT)/build/linux_gs_test
 	@if [ -d "$(ROOT)/build/toolchain-root" ]; then \
 		$(ROOT)/scripts/compat-linux-toolchain-test $(ROOT)/build/toolchain-root; \
 	fi
@@ -110,4 +115,4 @@ vkernel-agy-glibc-test: runtime tests
 	python3 $(ROOT)/tests/run_vkernel_test.py --agy-glibc
 
 clean:
-	rm -rf $(ROOT)/build/*.o $(ROOT)/build/vdso.so $(ROOT)/build/compat-linux $(ROOT)/build/test_sud $(ROOT)/build/linux_hello $(ROOT)/build/linux_fs_test $(ROOT)/build/linux_net_test $(ROOT)/build/linux_proc_test $(ROOT)/build/linux_sig_test $(ROOT)/build/xchg* $(ROOT)/build/vkernel.pid
+	rm -rf $(ROOT)/build/*.o $(ROOT)/build/vdso.so $(ROOT)/build/compat-linux $(ROOT)/build/test_sud $(ROOT)/build/linux_hello $(ROOT)/build/linux_fs_test $(ROOT)/build/linux_net_test $(ROOT)/build/linux_proc_test $(ROOT)/build/linux_sig_test $(ROOT)/build/linux_gs_test $(ROOT)/build/xchg* $(ROOT)/build/vkernel.pid

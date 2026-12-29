@@ -299,6 +299,15 @@ _Static_assert(sizeof(struct dfly_msqid_ds) == 160, "dfly_msqid_ds size");
 #define DFLY_MAP_FIXED		0x0010
 #define DFLY_MAP_STACK		0x0400
 #define DFLY_MAP_ANON		0x1000
+#define DFLY_MAP_TRYFIXED	0x00010000ULL
+#define DFLY_MAP_SIZEALIGN	0x00040000ULL
+
+#define DFLY_SUD_IOC_SET_STACK	0x80085306ULL
+
+#define HOST_SLAB_SIZE		131072ULL /* 128 KB, power of 2 for MAP_SIZEALIGN */
+#define HOST_SLAB_MASK		(~(HOST_SLAB_SIZE - 1ULL))
+#define HOST_SIGALT_OFF		4096ULL
+#define HOST_SIGALT_SIZE	16384ULL
 
 #define DFLY_MS_SYNC		0x0000
 #define DFLY_MS_ASYNC		0x0001
@@ -844,5 +853,13 @@ struct host_tls {
 	uint32_t	sud_enabled;	/* offset 96 */
 	uint32_t	pad3;		/* offset 100 */
 };
+
+static inline struct host_tls *
+cur_htls(void)
+{
+	uintptr_t sp;
+	__asm__ __volatile__("movq %%rsp, %0" : "=r"(sp));
+	return (struct host_tls *)(sp & HOST_SLAB_MASK);
+}
 
 #endif /* !_DFLY_SYSCALL_H_ */
