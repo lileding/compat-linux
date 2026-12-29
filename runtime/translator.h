@@ -88,6 +88,10 @@ int is_proc_self_exe(const char *path);
 int parse_proc_self_fd(const char *path, uint64_t *out_fd);
 int try_open_proc_self_fd(const char *path, uint64_t lflags, int64_t *out_fd);
 int strip_chroot_prefix(const char *host_path, char *out, size_t outsz);
+void tr_dircache_invalidate(void);
+void tr_dircache_reset_after_fork(void);
+int resolve_chroot_stat_fast(const char *path, int nofollow,
+    struct dfly_stat *ds_out, int64_t *err_out);
 int resolve_guest_path(int64_t dfd, const char *path, char *buf, size_t bufsz,
     int flags, const char **out_path, int *resolved_abs);
 const char *resolve_linux_path(const char *path, char *buf, size_t bufsz,
@@ -138,6 +142,8 @@ int64_t create_mem_tmpfile(const char *tag, uint64_t lflags);
 int is_virtual_sys_path(const char *path);
 int try_open_proc_virtual(const char *path, uint64_t lflags, int64_t *out_fd);
 int try_stat_proc_virtual(const char *path, struct linux_stat *ls);
+int try_stat_proc_virtual_nf(const char *path, struct linux_stat *ls,
+    int nofollow);
 int try_readlink_proc_virtual(const char *path, char *buf, uint64_t bufsiz,
     int64_t *out_ret);
 int tr_procfs_try_getdents(int fd, uint64_t buf_ptr, uint64_t count, int is64,
@@ -184,7 +190,8 @@ int pidfd_get_pid(int fd, int32_t *pid_out);
 int linux_rlimit_to_dfly(uint64_t lres, uint64_t *dres);
 int64_t handle_prlimit64(uint64_t pid, uint64_t lres, uint64_t new_ptr,
     uint64_t old_ptr);
-int64_t handle_prctl(uint64_t opt, uint64_t arg2);
+int64_t handle_prctl(uint64_t opt, uint64_t arg2, uint64_t arg3,
+    uint64_t arg4, uint64_t arg5);
 int64_t handle_futex(uint64_t uaddr, uint64_t op, uint64_t val,
     uint64_t timeout_ptr, uint64_t uaddr2, uint64_t val3);
 int64_t handle_process_fork(struct sud_uframe *uf, uint64_t flags,
@@ -259,6 +266,7 @@ int64_t handle_recvmmsg(uint64_t fd, uint64_t msgvec_ptr, uint64_t vlen,
 void linux_sigset_to_dfly(uint64_t lmask, struct dfly_sigset *dmask);
 uint64_t dfly_sigset_to_linux(const struct dfly_sigset *dmask);
 void deliver_deferred_signal(struct sud_uframe *uf);
+int deliver_sud_sigsys(struct sud_uframe *uf);
 int64_t handle_rt_sigaction(uint64_t lsig, uint64_t act_ptr,
     uint64_t oldact_ptr, uint64_t sigsetsize);
 int64_t handle_rt_sigprocmask(uint64_t lhow, uint64_t set_ptr,

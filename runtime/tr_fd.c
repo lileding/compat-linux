@@ -1406,4 +1406,5 @@ tr_fd_reset_locks_after_fork(void)
 	g_pfd_lock = 0;
 	nl_reset_lock_after_fork();
 	tr_procfs_reset_after_fork();
+	tr_dircache_reset_after_fork();
 }

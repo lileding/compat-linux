@@ -300,6 +300,11 @@ dfly_stat_to_linux(const struct dfly_stat *ds, struct linux_stat *ls)
 	ls->st_uid = (g_fake_root && ds->st_uid == g_host_uid) ? 0 : ds->st_uid;
 	ls->st_gid = (g_fake_root && ds->st_gid == g_host_gid) ? 0 : ds->st_gid;
 	ls->st_rdev = (uint64_t)ds->st_rdev;
+	if ((ds->st_mode & 0170000) == 0020000 &&
+	    ((ds->st_rdev >> 8) & 0xffU) == 34U) {
+		/* Map DragonFly DRM char device major 34 -> Linux major 226 */
+		ls->st_rdev = (226ULL << 8) | (uint64_t)(ds->st_rdev & 0xffU);
+	}
 	ls->st_size = ds->st_size;
 	ls->st_blksize = ds->st_blksize;
 	ls->st_blocks = ds->st_blocks;

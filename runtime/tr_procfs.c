@@ -340,6 +340,422 @@ parse_net_sys_path(const char *path, char ifname[32], const char **out_attr)
 	return 0;
 }
 
+struct drm_pci_info {
+	int		probed;
+	int		present;
+	uint16_t	vendor;
+	uint16_t	device;
+	uint16_t	subvendor;
+	uint16_t	subdevice;
+	uint32_t	pci_class;
+	uint32_t	bus;
+	uint32_t	slot;
+	uint32_t	func;
+	char		driver[32];
+	char		pci_addr[24]; /* e.g. "0000:08:00.0" */
+};
+
+static struct drm_pci_info g_drm_pci;
+
+static int
+sysctl_by_name_str(const char *name, char *out, size_t outsz)
+{
+	int name2oid[2] = { 0 /* CTL_SYSCTL */, 3 /* CTL_SYSCTL_NAME2OID */ };
+	int oid[16];
+	size_t oidlen = sizeof(oid);
+	int64_t r = dfly_syscall6(DFLY_SYS___sysctl,
+	    (uint64_t)(uintptr_t)name2oid, 2,
+	    (uint64_t)(uintptr_t)oid, (uint64_t)(uintptr_t)&oidlen,
+	    (uint64_t)(uintptr_t)name, k_strlen(name));
+	if (r < 0 || oidlen < sizeof(int))
+		return -1;
+	size_t olen = outsz - 1;
+	r = dfly_syscall6(DFLY_SYS___sysctl,
+	    (uint64_t)(uintptr_t)oid, oidlen / sizeof(int),
+	    (uint64_t)(uintptr_t)out, (uint64_t)(uintptr_t)&olen, 0, 0);
+	if (r < 0)
+		return -1;
+	if (olen >= outsz)
+		olen = outsz - 1;
+	out[olen] = 0;
+	return 0;
+}
+
+static uint64_t
+parse_hex_after_key(const char *s, const char *key)
+{
+	size_t klen = k_strlen(key);
+	for (const char *p = s; *p != 0; p++) {
+		if ((p == s || p[-1] == ' ' || p[-1] == '\t') &&
+		    k_starts_with(p, key)) {
+			p += klen;
+			if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X'))
+				p += 2;
+			uint64_t v = 0;
+			for (;;) {
+				char c = *p++;
+				if (c >= '0' && c <= '9')
+					v = (v << 4) | (uint64_t)(c - '0');
+				else if (c >= 'a' && c <= 'f')
+					v = (v << 4) | (uint64_t)(c - 'a' + 10);
+				else if (c >= 'A' && c <= 'F')
+					v = (v << 4) | (uint64_t)(c - 'A' + 10);
+				else
+					break;
+			}
+			return v;
+		}
+	}
+	return 0;
+}
+
+static uint32_t
+parse_dec_after_key(const char *s, const char *key)
+{
+	size_t klen = k_strlen(key);
+	for (const char *p = s; *p != 0; p++) {
+		if ((p == s || p[-1] == ' ' || p[-1] == '\t') &&
+		    k_starts_with(p, key)) {
+			p += klen;
+			uint32_t v = 0;
+			while (*p >= '0' && *p <= '9')
+				v = v * 10U + (uint32_t)(*p++ - '0');
+			return v;
+		}
+	}
+	return 0;
+}
+
+static void
+drm_probe_pci_info(void)
+{
+	if (__atomic_load_n(&g_drm_pci.probed, __ATOMIC_ACQUIRE))
+		return;
+	struct drm_pci_info info;
+	k_bzero(&info, sizeof(info));
+	info.probed = 1;
+
+	char drm_parent[64];
+	if (sysctl_by_name_str("dev.drm.0.%parent", drm_parent,
+	    sizeof(drm_parent)) < 0 || drm_parent[0] == 0) {
+		g_drm_pci = info;
+		__atomic_store_n(&g_drm_pci.probed, 1, __ATOMIC_RELEASE);
+		return;
+	}
+	/* Map e.g. "vgapci0" -> unit '0' */
+	char unit[16];
+	size_t ulen = 0;
+	for (const char *p = drm_parent; *p != 0; p++) {
+		if (*p >= '0' && *p <= '9' && ulen + 1 < sizeof(unit))
+			unit[ulen++] = *p;
+	}
+	if (ulen == 0) {
+		unit[0] = '0';
+		ulen = 1;
+	}
+	unit[ulen] = 0;
+
+	char key[64], val[256];
+	struct fmt_buf fb;
+	fb.len = 0;
+	fb_str(&fb, "dev.vgapci."); fb_str(&fb, unit); fb_str(&fb, ".%pnpinfo");
+	fb_ch(&fb, 0);
+	k_strlcpy(key, fb.buf, sizeof(key));
+	if (sysctl_by_name_str(key, val, sizeof(val)) == 0) {
+		info.vendor = (uint16_t)parse_hex_after_key(val, "vendor=");
+		info.device = (uint16_t)parse_hex_after_key(val, "device=");
+		info.subvendor = (uint16_t)parse_hex_after_key(val, "subvendor=");
+		info.subdevice = (uint16_t)parse_hex_after_key(val, "subdevice=");
+		info.pci_class = (uint32_t)parse_hex_after_key(val, "class=");
+	}
+
+	fb.len = 0;
+	fb_str(&fb, "dev.vgapci."); fb_str(&fb, unit); fb_str(&fb, ".%location");
+	fb_ch(&fb, 0);
+	k_strlcpy(key, fb.buf, sizeof(key));
+	if (sysctl_by_name_str(key, val, sizeof(val)) == 0) {
+		info.slot = parse_dec_after_key(val, "slot=");
+		info.func = parse_dec_after_key(val, "function=");
+	}
+
+	fb.len = 0;
+	fb_str(&fb, "dev.vgapci."); fb_str(&fb, unit); fb_str(&fb, ".%parent");
+	fb_ch(&fb, 0);
+	k_strlcpy(key, fb.buf, sizeof(key));
+	if (sysctl_by_name_str(key, val, sizeof(val)) == 0 &&
+	    k_starts_with(val, "pci")) {
+		uint32_t bus = 0;
+		for (const char *p = val + 3; *p >= '0' && *p <= '9'; p++)
+			bus = bus * 10U + (uint32_t)(*p - '0');
+		info.bus = bus;
+	}
+
+	fb.len = 0;
+	fb_str(&fb, "0000:");
+	fb_hex2(&fb, (uint8_t)info.bus);
+	fb_ch(&fb, ':');
+	fb_hex2(&fb, (uint8_t)info.slot);
+	fb_ch(&fb, '.');
+	fb_i64(&fb, info.func);
+	fb_ch(&fb, 0);
+	k_strlcpy(info.pci_addr, fb.buf, sizeof(info.pci_addr));
+
+	if (info.vendor == 0x1002)
+		k_strlcpy(info.driver, "amdgpu", sizeof(info.driver));
+	else if (info.vendor == 0x8086)
+		k_strlcpy(info.driver, "i915", sizeof(info.driver));
+	else
+		k_strlcpy(info.driver, "drm", sizeof(info.driver));
+
+	info.present = (info.vendor != 0);
+	g_drm_pci = info;
+	__atomic_store_n(&g_drm_pci.probed, 1, __ATOMIC_RELEASE);
+}
+
+static void
+fb_hex4(struct fmt_buf *fb, uint16_t v)
+{
+	fb_hex2(fb, (uint8_t)(v >> 8));
+	fb_hex2(fb, (uint8_t)(v & 0xff));
+}
+
+static void
+fb_hex6(struct fmt_buf *fb, uint32_t v)
+{
+	fb_hex2(fb, (uint8_t)(v >> 16));
+	fb_hex2(fb, (uint8_t)(v >> 8));
+	fb_hex2(fb, (uint8_t)(v & 0xff));
+}
+
+static void
+fb_hex4_upper(struct fmt_buf *fb, uint16_t v)
+{
+	static const char hex[] = "0123456789ABCDEF";
+	fb_ch(fb, hex[(v >> 12) & 0xf]);
+	fb_ch(fb, hex[(v >> 8) & 0xf]);
+	fb_ch(fb, hex[(v >> 4) & 0xf]);
+	fb_ch(fb, hex[v & 0xf]);
+}
+
+static int
+parse_drm_pci_attr(const char *path, const char **attr_out, int *minor_out)
+{
+	drm_probe_pci_info();
+	if (!g_drm_pci.present)
+		return 0;
+	if (minor_out != NULL)
+		*minor_out = -1;
+
+	/* /sys/dev/char/226:{0,128}[/...] */
+	if (k_starts_with(path, "/sys/dev/char/226:")) {
+		const char *p = path + 18;
+		int minor = -1;
+		if (p[0] == '0' && (p[1] == 0 || p[1] == '/')) {
+			minor = 0; p += 1;
+		} else if (k_starts_with(p, "128") && (p[3] == 0 || p[3] == '/')) {
+			minor = 128; p += 3;
+		} else {
+			return 0;
+		}
+		if (minor_out != NULL)
+			*minor_out = minor;
+		if (*p == 0) {
+			*attr_out = "@minor_link";
+			return 1;
+		}
+		if (k_streq(p, "/uevent")) {
+			*attr_out = "@minor_uevent";
+			return 1;
+		}
+		if (k_streq(p, "/subsystem")) {
+			*attr_out = "@class_drm_link";
+			return 1;
+		}
+		if (k_streq(p, "/device")) {
+			*attr_out = "@device_link";
+			return 1;
+		}
+		if (k_starts_with(p, "/device/")) {
+			const char *sub = p + 8;
+			if (k_streq(sub, "subsystem"))
+				*attr_out = "@subsystem_link";
+			else if (k_streq(sub, "drm"))
+				*attr_out = "@drm_dir";
+			else
+				*attr_out = sub;
+			return 1;
+		}
+		return 0;
+	}
+
+	/* /sys/class/drm/{card0,renderD128}[/...] */
+	if (k_starts_with(path, "/sys/class/drm/")) {
+		const char *p = path + 15;
+		int minor = -1;
+		if (k_starts_with(p, "card0") && (p[5] == 0 || p[5] == '/')) {
+			minor = 0; p += 5;
+		} else if (k_starts_with(p, "renderD128") &&
+		    (p[10] == 0 || p[10] == '/')) {
+			minor = 128; p += 10;
+		} else {
+			return 0;
+		}
+		if (minor_out != NULL)
+			*minor_out = minor;
+		if (*p == 0) {
+			*attr_out = "@minor_link";
+			return 1;
+		}
+		if (k_streq(p, "/uevent")) {
+			*attr_out = "@minor_uevent";
+			return 1;
+		}
+		if (k_streq(p, "/subsystem")) {
+			*attr_out = "@class_drm_link";
+			return 1;
+		}
+		if (k_streq(p, "/device")) {
+			*attr_out = "@device_link";
+			return 1;
+		}
+		if (k_starts_with(p, "/device/")) {
+			const char *sub = p + 8;
+			if (k_streq(sub, "subsystem"))
+				*attr_out = "@subsystem_link";
+			else if (k_streq(sub, "drm"))
+				*attr_out = "@drm_dir";
+			else
+				*attr_out = sub;
+			return 1;
+		}
+		return 0;
+	}
+
+	/* /sys/devices/pci0000:00/<pci_addr>[/...] */
+	const char *pfx = "/sys/devices/pci0000:00/";
+	if (k_starts_with(path, pfx)) {
+		const char *p = path + k_strlen(pfx);
+		size_t alen = k_strlen(g_drm_pci.pci_addr);
+		if (!k_starts_with(p, g_drm_pci.pci_addr))
+			return 0;
+		p += alen;
+		if (*p == 0) {
+			*attr_out = "@pci_dir";
+			return 1;
+		}
+		if (*p != '/')
+			return 0;
+		p++;
+		if (k_streq(p, "drm")) {
+			*attr_out = "@drm_dir";
+			return 1;
+		}
+		if (k_streq(p, "drm/card0")) {
+			if (minor_out != NULL) *minor_out = 0;
+			*attr_out = "@minor_dir";
+			return 1;
+		}
+		if (k_streq(p, "drm/renderD128")) {
+			if (minor_out != NULL) *minor_out = 128;
+			*attr_out = "@minor_dir";
+			return 1;
+		}
+		if (k_streq(p, "drm/card0/uevent")) {
+			if (minor_out != NULL) *minor_out = 0;
+			*attr_out = "@minor_uevent";
+			return 1;
+		}
+		if (k_streq(p, "drm/renderD128/uevent")) {
+			if (minor_out != NULL) *minor_out = 128;
+			*attr_out = "@minor_uevent";
+			return 1;
+		}
+		if (k_streq(p, "drm/card0/device")) {
+			if (minor_out != NULL) *minor_out = 0;
+			*attr_out = "@device_link";
+			return 1;
+		}
+		if (k_streq(p, "drm/renderD128/device")) {
+			if (minor_out != NULL) *minor_out = 128;
+			*attr_out = "@device_link";
+			return 1;
+		}
+		if (k_streq(p, "subsystem")) {
+			*attr_out = "@subsystem_link";
+			return 1;
+		}
+		*attr_out = p;
+		return 1;
+	}
+	return 0;
+}
+
+static int
+is_known_pci_file_attr(const char *attr)
+{
+	return k_streq(attr, "vendor") ||
+	       k_streq(attr, "device") ||
+	       k_streq(attr, "subsystem_vendor") ||
+	       k_streq(attr, "subsystem_device") ||
+	       k_streq(attr, "class") ||
+	       k_streq(attr, "revision") ||
+	       k_streq(attr, "config") ||
+	       k_streq(attr, "uevent") ||
+	       k_streq(attr, "@minor_uevent");
+}
+
+static void
+emit_pci_attr(int64_t fd, const char *attr, int minor)
+{
+	struct fmt_buf fb;
+	fb.len = 0;
+	if (k_streq(attr, "vendor")) {
+		fb_str(&fb, "0x"); fb_hex4(&fb, g_drm_pci.vendor); fb_ch(&fb, '\n');
+	} else if (k_streq(attr, "device")) {
+		fb_str(&fb, "0x"); fb_hex4(&fb, g_drm_pci.device); fb_ch(&fb, '\n');
+	} else if (k_streq(attr, "subsystem_vendor")) {
+		fb_str(&fb, "0x"); fb_hex4(&fb, g_drm_pci.subvendor); fb_ch(&fb, '\n');
+	} else if (k_streq(attr, "subsystem_device")) {
+		fb_str(&fb, "0x"); fb_hex4(&fb, g_drm_pci.subdevice); fb_ch(&fb, '\n');
+	} else if (k_streq(attr, "class")) {
+		fb_str(&fb, "0x"); fb_hex6(&fb, g_drm_pci.pci_class); fb_ch(&fb, '\n');
+	} else if (k_streq(attr, "revision")) {
+		fb_str(&fb, "0x00\n");
+	} else if (k_streq(attr, "config")) {
+		uint8_t cfg[256];
+		k_bzero(cfg, sizeof(cfg));
+		cfg[0x00] = (uint8_t)(g_drm_pci.vendor & 0xff);
+		cfg[0x01] = (uint8_t)(g_drm_pci.vendor >> 8);
+		cfg[0x02] = (uint8_t)(g_drm_pci.device & 0xff);
+		cfg[0x03] = (uint8_t)(g_drm_pci.device >> 8);
+		cfg[0x08] = 0x00; /* revision */
+		cfg[0x09] = (uint8_t)(g_drm_pci.pci_class & 0xff);
+		cfg[0x0a] = (uint8_t)((g_drm_pci.pci_class >> 8) & 0xff);
+		cfg[0x0b] = (uint8_t)((g_drm_pci.pci_class >> 16) & 0xff);
+		cfg[0x2c] = (uint8_t)(g_drm_pci.subvendor & 0xff);
+		cfg[0x2d] = (uint8_t)(g_drm_pci.subvendor >> 8);
+		cfg[0x2e] = (uint8_t)(g_drm_pci.subdevice & 0xff);
+		cfg[0x2f] = (uint8_t)(g_drm_pci.subdevice >> 8);
+		write_all(fd, (const char *)cfg, sizeof(cfg));
+		return;
+	} else if (k_streq(attr, "uevent")) {
+		fb_str(&fb, "DRIVER="); fb_str(&fb, g_drm_pci.driver); fb_ch(&fb, '\n');
+		fb_str(&fb, "PCI_CLASS="); fb_hex_raw(&fb, g_drm_pci.pci_class); fb_ch(&fb, '\n');
+		fb_str(&fb, "PCI_ID="); fb_hex4_upper(&fb, g_drm_pci.vendor);
+		fb_ch(&fb, ':'); fb_hex4_upper(&fb, g_drm_pci.device); fb_ch(&fb, '\n');
+		fb_str(&fb, "PCI_SUBSYS_ID="); fb_hex4_upper(&fb, g_drm_pci.subvendor);
+		fb_ch(&fb, ':'); fb_hex4_upper(&fb, g_drm_pci.subdevice); fb_ch(&fb, '\n');
+		fb_str(&fb, "PCI_SLOT_NAME="); fb_str(&fb, g_drm_pci.pci_addr); fb_ch(&fb, '\n');
+	} else if (k_streq(attr, "@minor_uevent")) {
+		fb_str(&fb, "MAJOR=226\nMINOR=");
+		fb_i64(&fb, minor);
+		fb_str(&fb, "\nDEVNAME=dri/");
+		fb_str(&fb, (minor == 128) ? "renderD128" : "card0");
+		fb_str(&fb, "\nDEVTYPE=drm_minor\n");
+	}
+	fb_flush_fd(fd, &fb);
+}
+
 int
 is_virtual_sys_path(const char *path)
 {
@@ -349,13 +765,23 @@ is_virtual_sys_path(const char *path)
 	       k_streq(path, "/sys/class") ||
 	       k_streq(path, "/sys/class/net") ||
 	       k_starts_with(path, "/sys/class/net/") ||
+	       k_streq(path, "/sys/class/drm") ||
+	       k_starts_with(path, "/sys/class/drm/") ||
+	       k_streq(path, "/sys/bus") ||
+	       k_streq(path, "/sys/bus/pci") ||
+	       k_streq(path, "/sys/bus/pci/devices") ||
+	       k_streq(path, "/sys/dev") ||
+	       k_streq(path, "/sys/dev/char") ||
+	       k_starts_with(path, "/sys/dev/char/") ||
 	       k_streq(path, "/sys/fs") ||
 	       k_streq(path, "/sys/fs/cgroup") ||
 	       k_starts_with(path, "/sys/fs/cgroup/") ||
 	       k_streq(path, "/sys/devices") ||
 	       k_streq(path, "/sys/devices/system") ||
 	       k_streq(path, "/sys/devices/system/cpu") ||
-	       k_starts_with(path, "/sys/devices/system/cpu/");
+	       k_starts_with(path, "/sys/devices/system/cpu/") ||
+	       k_streq(path, "/sys/devices/pci0000:00") ||
+	       k_starts_with(path, "/sys/devices/pci0000:00/");
 }
 
 static int
@@ -1071,11 +1497,47 @@ open_virtual_dir(const char *path, uint64_t lflags, int64_t *out_fd)
 	const char *sub = NULL;
 
 	if (k_streq(path, "/sys")) {
+		vdir_add(&vd, "bus", 4);
 		vdir_add(&vd, "class", 4);
+		vdir_add(&vd, "dev", 4);
 		vdir_add(&vd, "devices", 4);
 		vdir_add(&vd, "fs", 4);
+	} else if (k_streq(path, "/sys/bus")) {
+		vdir_add(&vd, "pci", 4);
+	} else if (k_streq(path, "/sys/bus/pci")) {
+		vdir_add(&vd, "devices", 4);
+	} else if (k_streq(path, "/sys/bus/pci/devices")) {
+		drm_probe_pci_info();
+		if (g_drm_pci.present)
+			vdir_add(&vd, g_drm_pci.pci_addr, 10);
 	} else if (k_streq(path, "/sys/class")) {
 		vdir_add(&vd, "net", 4);
+		drm_probe_pci_info();
+		if (g_drm_pci.present)
+			vdir_add(&vd, "drm", 4);
+	} else if (k_streq(path, "/sys/class/drm")) {
+		drm_probe_pci_info();
+		if (g_drm_pci.present) {
+			vdir_add(&vd, "card0", 10);
+			vdir_add(&vd, "renderD128", 10);
+		}
+	} else if (k_streq(path, "/sys/dev")) {
+		vdir_add(&vd, "char", 4);
+	} else if (k_streq(path, "/sys/dev/char")) {
+		drm_probe_pci_info();
+		if (g_drm_pci.present) {
+			vdir_add(&vd, "226:0", 10);
+			vdir_add(&vd, "226:128", 10);
+		}
+	} else if (k_streq(path, "/sys/devices")) {
+		vdir_add(&vd, "system", 4);
+		drm_probe_pci_info();
+		if (g_drm_pci.present)
+			vdir_add(&vd, "pci0000:00", 4);
+	} else if (k_streq(path, "/sys/devices/pci0000:00")) {
+		drm_probe_pci_info();
+		if (g_drm_pci.present)
+			vdir_add(&vd, g_drm_pci.pci_addr, 4);
 	} else if (k_streq(path, "/sys/class/net")) {
 		struct compat_net_iface ifs[32];
 		int n = net_list_ifaces(ifs, 32);
@@ -1103,8 +1565,6 @@ open_virtual_dir(const char *path, uint64_t lflags, int64_t *out_fd)
 		vdir_add(&vd, "memory.max", 8);
 		vdir_add(&vd, "memory.current", 8);
 		vdir_add(&vd, "pids.max", 8);
-	} else if (k_streq(path, "/sys/devices")) {
-		vdir_add(&vd, "system", 4);
 	} else if (k_streq(path, "/sys/devices/system")) {
 		vdir_add(&vd, "cpu", 4);
 	} else if (k_streq(path, "/sys/devices/system/cpu")) {
@@ -1170,9 +1630,15 @@ open_virtual_dir(const char *path, uint64_t lflags, int64_t *out_fd)
 static int
 is_vdir_path(const char *path, int32_t pid, int is_self, const char *sub)
 {
-	if (k_streq(path, "/sys") || k_streq(path, "/sys/class") ||
-	    k_streq(path, "/sys/class/net") || k_streq(path, "/sys/fs") ||
-	    k_streq(path, "/sys/fs/cgroup") || k_streq(path, "/sys/devices") ||
+	if (k_streq(path, "/sys") || k_streq(path, "/sys/bus") ||
+	    k_streq(path, "/sys/bus/pci") ||
+	    k_streq(path, "/sys/bus/pci/devices") ||
+	    k_streq(path, "/sys/class") ||
+	    k_streq(path, "/sys/class/net") || k_streq(path, "/sys/class/drm") ||
+	    k_streq(path, "/sys/dev") || k_streq(path, "/sys/dev/char") ||
+	    k_streq(path, "/sys/fs") || k_streq(path, "/sys/fs/cgroup") ||
+	    k_streq(path, "/sys/devices") ||
+	    k_streq(path, "/sys/devices/pci0000:00") ||
 	    k_streq(path, "/sys/devices/system") ||
 	    k_streq(path, "/sys/devices/system/cpu") ||
 	    k_streq(path, "/proc/sys") || k_streq(path, "/proc/sys/kernel") ||
@@ -1269,6 +1735,36 @@ try_open_proc_virtual(const char *path, uint64_t lflags, int64_t *out_fd)
 		return 1;
 	}
 
+	const char *pci_attr = NULL;
+	int drm_minor = -1;
+	if (parse_drm_pci_attr(path, &pci_attr, &drm_minor)) {
+		if (is_known_pci_file_attr(pci_attr)) {
+			int64_t fd = create_mem_tmpfile("drm", lflags);
+			if (fd < 0) {
+				*out_fd = fd;
+				return 1;
+			}
+			emit_pci_attr(fd, pci_attr, drm_minor);
+			dfly_syscall4(DFLY_SYS_lseek, (uint64_t)fd, 0, 0, 0);
+			*out_fd = fd;
+			return 1;
+		}
+		if (k_streq(pci_attr, "@pci_dir") ||
+		    k_streq(pci_attr, "@drm_dir") ||
+		    k_streq(pci_attr, "@minor_dir") ||
+		    k_streq(pci_attr, "@minor_link") ||
+		    k_streq(pci_attr, "@device_link") ||
+		    k_streq(pci_attr, "@subsystem_link") ||
+		    k_streq(pci_attr, "@class_drm_link")) {
+			int64_t fd = dfly_syscall3(DFLY_SYS_open,
+			    (uint64_t)(uintptr_t)"/",
+			    DFLY_O_RDONLY | DFLY_O_DIRECTORY | DFLY_O_CLOEXEC, 0);
+			*out_fd = bsd_neg_to_linux(fd);
+			return 1;
+		}
+		return 0;
+	}
+
 	if (!is_pid)
 		return 0;
 
@@ -1336,7 +1832,7 @@ fill_vstat(struct linux_stat *ls, uint32_t mode, uint64_t ino)
 }
 
 int
-try_stat_proc_virtual(const char *path, struct linux_stat *ls)
+try_stat_proc_virtual_nf(const char *path, struct linux_stat *ls, int nofollow)
 {
 	if (path == NULL || ls == NULL)
 		return 0;
@@ -1345,9 +1841,22 @@ try_stat_proc_virtual(const char *path, struct linux_stat *ls)
 
 	char nbuf[256];
 	size_t plen = k_strlen(path);
-	if (plen > 1 && path[plen - 1] == '/' && plen < sizeof(nbuf)) {
-		k_memcpy(nbuf, path, plen - 1);
-		nbuf[plen - 1] = 0;
+	if (plen < sizeof(nbuf)) {
+		k_memcpy(nbuf, path, plen + 1);
+		while (plen > 1 && nbuf[plen - 1] == '/')
+			nbuf[--plen] = 0;
+		if (plen > 2 && nbuf[plen - 2] == '/' && nbuf[plen - 1] == '.') {
+			plen -= 2;
+			nbuf[plen] = 0;
+		} else if (plen > 3 && nbuf[plen - 3] == '/' &&
+		    nbuf[plen - 2] == '.' && nbuf[plen - 1] == '.') {
+			plen -= 3;
+			while (plen > 1 && nbuf[plen - 1] != '/')
+				plen--;
+			if (plen > 1)
+				plen--;
+			nbuf[plen] = 0;
+		}
 		path = nbuf;
 	}
 
@@ -1359,6 +1868,32 @@ try_stat_proc_virtual(const char *path, struct linux_stat *ls)
 	if (is_vdir_path(path, pid, is_self, sub)) {
 		fill_vstat(ls, 0040555U, 0x70001ULL);
 		return 1;
+	}
+
+	const char *pci_attr = NULL;
+	int drm_minor = -1;
+	if (parse_drm_pci_attr(path, &pci_attr, &drm_minor)) {
+		if (k_streq(pci_attr, "@minor_link") ||
+		    k_streq(pci_attr, "@device_link") ||
+		    k_streq(pci_attr, "@subsystem_link") ||
+		    k_streq(pci_attr, "@class_drm_link")) {
+			fill_vstat(ls, nofollow ? 0120777U : 0040555U,
+			    0x74000ULL + (uint64_t)(drm_minor > 0 ? drm_minor : 0));
+			return 1;
+		}
+		if (k_streq(pci_attr, "@pci_dir") ||
+		    k_streq(pci_attr, "@drm_dir") ||
+		    k_streq(pci_attr, "@minor_dir")) {
+			fill_vstat(ls, 0040555U, 0x74100ULL);
+			return 1;
+		}
+		if (is_known_pci_file_attr(pci_attr)) {
+			fill_vstat(ls, 0100444U, 0x74200ULL);
+			if (k_streq(pci_attr, "config"))
+				ls->st_size = 256;
+			return 1;
+		}
+		return 0;
 	}
 
 	char ifname[32];
@@ -1420,11 +1955,48 @@ try_stat_proc_virtual(const char *path, struct linux_stat *ls)
 }
 
 int
+try_stat_proc_virtual(const char *path, struct linux_stat *ls)
+{
+	return try_stat_proc_virtual_nf(path, ls, 0);
+}
+
+int
 try_readlink_proc_virtual(const char *path, char *buf, uint64_t bufsiz,
     int64_t *out_ret)
 {
 	if (path == NULL || buf == NULL)
 		return 0;
+	if (is_virtual_sys_path(path)) {
+		const char *pci_attr = NULL;
+		int drm_minor = -1;
+		if (parse_drm_pci_attr(path, &pci_attr, &drm_minor)) {
+			struct fmt_buf fb;
+			fb.len = 0;
+			if (k_streq(pci_attr, "@minor_link")) {
+				fb_str(&fb, "../../devices/pci0000:00/");
+				fb_str(&fb, g_drm_pci.pci_addr);
+				fb_str(&fb, "/drm/");
+				fb_str(&fb, (drm_minor == 128) ?
+				    "renderD128" : "card0");
+			} else if (k_streq(pci_attr, "@device_link")) {
+				fb_str(&fb, "../../../");
+				fb_str(&fb, g_drm_pci.pci_addr);
+			} else if (k_streq(pci_attr, "@subsystem_link")) {
+				fb_str(&fb, "../../../bus/pci");
+			} else if (k_streq(pci_attr, "@class_drm_link")) {
+				fb_str(&fb, "../../../../class/drm");
+			} else {
+				return 0;
+			}
+			size_t n = fb.len;
+			if (n > bufsiz)
+				n = bufsiz;
+			k_memcpy(buf, fb.buf, n);
+			*out_ret = (int64_t)n;
+			return 1;
+		}
+		return 0;
+	}
 	int32_t pid = 0;
 	int is_self = 0;
 	const char *sub = NULL;

@@ -43,7 +43,8 @@ handle_prlimit64(uint64_t pid, uint64_t lres, uint64_t new_ptr, uint64_t old_ptr
 }
 
 int64_t
-handle_prctl(uint64_t opt, uint64_t arg2)
+handle_prctl(uint64_t opt, uint64_t arg2, uint64_t arg3, uint64_t arg4,
+    uint64_t arg5)
 {
 	switch (opt) {
 	case L_PR_SET_PDEATHSIG:
@@ -59,6 +60,35 @@ handle_prctl(uint64_t opt, uint64_t arg2)
 			return -L_EFAULT;
 		k_strlcpy((char *)(uintptr_t)arg2, "antigravity", 16);
 		return 0;
+	case L_PR_SET_SYSCALL_USER_DISPATCH: {
+		if (arg2 == L_PR_SYS_DISPATCH_OFF) {
+			if (arg3 != 0 || arg4 != 0 || arg5 != 0)
+				return -L_EINVAL;
+			uint64_t z64 = 0;
+			uint32_t z32 = 0;
+			__asm__ __volatile__(
+			    "movl %0, %%gs:96\n\t"
+			    "movq %1, %%gs:72\n\t"
+			    "movq %1, %%gs:80\n\t"
+			    "movq %1, %%gs:88\n\t"
+			    : : "r"(z32), "r"(z64) : "memory");
+			return 0;
+		}
+		if (arg2 == L_PR_SYS_DISPATCH_ON) {
+			if (arg4 > 0 && arg3 + arg4 < arg3)
+				return -L_EINVAL;
+			uint32_t one = 1;
+			__asm__ __volatile__(
+			    "movq %0, %%gs:72\n\t"
+			    "movq %1, %%gs:80\n\t"
+			    "movq %2, %%gs:88\n\t"
+			    "movl %3, %%gs:96\n\t"
+			    : : "r"(arg3), "r"(arg4), "r"(arg5), "r"(one)
+			    : "memory");
+			return 0;
+		}
+		return -L_EINVAL;
+	}
 	default:
 		return -L_EINVAL;
 	}

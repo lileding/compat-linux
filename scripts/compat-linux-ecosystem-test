@@ -61,22 +61,22 @@ ensure_host_user_in_root() {
 	fi
 }
 
-ensure_eco_pkgs2() {
-	if [ -f "$TRIXIE_ROOT/.eco_pkgs2_ready" ]; then
+ensure_eco_pkgs3() {
+	if [ -f "$TRIXIE_ROOT/.eco_pkgs3_ready" ]; then
 		return 0
 	fi
-	echo "=== Install heavy server packages in trixie (redis, nginx, sqlite3, numpy, openjdk-21) ==="
+	echo "=== Install Mesa/Vulkan GPU packages in trixie ==="
 	env -i PATH="$CLEAN_ENV_PATH" HOME=/root \
 		"$CL" -C "$TRIXIE_ROOT" -F /bin/sh -c 'set -eu
 apt-get update
 DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-	redis-server nginx-light sqlite3 python3-numpy default-jdk-headless
+	mesa-utils-bin vulkan-tools mesa-vulkan-drivers libegl-mesa0 libgl1-mesa-dri
 test -z "$(dpkg --audit)"
-' 2>"$TMPDIR/apt2.err"
-	check_no_unimpl "apt-get install eco_pkgs2" "$TMPDIR/apt2.err"
+' 2>"$TMPDIR/apt3.err"
+	check_no_unimpl "apt-get install eco_pkgs3" "$TMPDIR/apt3.err"
 	chmod 1777 "$TRIXIE_ROOT/tmp"
-	touch "$TRIXIE_ROOT/.eco_pkgs2_ready"
-	echo "Heavy server packages installed OK"
+	touch "$TRIXIE_ROOT/.eco_pkgs3_ready"
+	echo "Mesa/Vulkan GPU packages installed OK"
 }
 
 ensure_trixie_base() {
@@ -201,6 +201,11 @@ fi
 if want_stage e6 || want_stage e7; then
 	ensure_eco_pkgs
 	ensure_eco_pkgs2
+fi
+
+if want_stage e9; then
+	ensure_eco_pkgs
+	ensure_eco_pkgs3
 fi
 
 if want_stage e2; then
@@ -1125,6 +1130,289 @@ gcc -O2 -Wall -pthread "$WORK/conc_test.c" -o "$WORK/conc_test"
 "$WORK/conc_test"
 '
 	echo "Stage E8 PASS"
+fi
+
+if want_stage e9; then
+	echo "=== Stage E9: SUD prctl (Wine-style), Wayland SCM_RIGHTS, & AMD GPU (DRM/EGL/Vulkan) ==="
+	run_stage_cmd "Stage E9 (SUD prctl + Wayland + GPU)" "$TMPDIR/e9.err" \
+		env -i PATH="$CLEAN_ENV_PATH" HOME=/tmp \
+		"$CL" -C "$TRIXIE_ROOT" /bin/sh -c 'set -eu
+WORK="/tmp/e9test.$$"
+mkdir -p "$WORK"
+trap "rm -rf $WORK" EXIT INT TERM
+
+# --- 1. Phase 2: prctl(PR_SET_SYSCALL_USER_DISPATCH) ---
+cat > "$WORK/sud_prctl.c" <<'\''CEOF'\''
+#define _GNU_SOURCE
+#include <errno.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <ucontext.h>
+#include <unistd.h>
+
+#ifndef PR_SET_SYSCALL_USER_DISPATCH
+#define PR_SET_SYSCALL_USER_DISPATCH 59
+#endif
+#ifndef PR_SYS_DISPATCH_OFF
+#define PR_SYS_DISPATCH_OFF 0
+#define PR_SYS_DISPATCH_ON  1
+#endif
+#ifndef SYSCALL_DISPATCH_FILTER_ALLOW
+#define SYSCALL_DISPATCH_FILTER_ALLOW 0
+#define SYSCALL_DISPATCH_FILTER_BLOCK 1
+#endif
+#ifndef SYS_USER_DISPATCH
+#define SYS_USER_DISPATCH 2
+#endif
+#ifndef AUDIT_ARCH_X86_64
+#define AUDIT_ARCH_X86_64 0xc000003eU
+#endif
+
+static volatile char g_selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+static volatile int g_hits = 0;
+static volatile int g_last_code = 0;
+static volatile int g_last_syscall = 0;
+static volatile unsigned int g_last_arch = 0;
+static volatile void *g_last_addr = NULL;
+static volatile long long g_last_r10 = 0;
+
+static void sigsys_handler(int sig, siginfo_t *si, void *ucp) {
+    (void)sig;
+    ucontext_t *uc = (ucontext_t *)ucp;
+    g_selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+    g_hits++;
+    g_last_code = si->si_code;
+    g_last_syscall = si->si_syscall;
+    g_last_arch = si->si_arch;
+    g_last_addr = si->si_call_addr;
+    g_last_r10 = uc->uc_mcontext.gregs[REG_R10];
+    uc->uc_mcontext.gregs[REG_RAX] = (long long)0xCAFEBABEUL;
+}
+
+__attribute__((noinline))
+static long do_exempt_getpid(void) {
+    long r;
+    __asm__ __volatile__("syscall" : "=a"(r) : "0"(SYS_getpid) : "rcx", "r11", "memory");
+    return r;
+}
+
+extern char exempt_start[], exempt_end[];
+__asm__(
+    ".text\n"
+    ".globl exempt_start, exempt_end\n"
+    "exempt_start:\n"
+    "movq %rdi, %rax\n"
+    "syscall\n"
+    "ret\n"
+    "exempt_end:\n"
+);
+typedef long (*exempt_fn_t)(long nr);
+
+__attribute__((noinline))
+static long do_trapped_syscall(long nr, long r10_val) {
+    register long r10 __asm__("r10") = r10_val;
+    long r;
+    __asm__ __volatile__(
+        "syscall"
+        : "=a"(r)
+        : "0"(nr), "r"(r10)
+        : "rcx", "r11", "memory");
+    return r;
+}
+
+int main(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = sigsys_handler;
+    sa.sa_flags = SA_SIGINFO;
+    if (sigaction(SIGSYS, &sa, NULL) != 0) {
+        perror("sigaction SIGSYS");
+        return 1;
+    }
+
+    uintptr_t off = (uintptr_t)exempt_start;
+    uintptr_t len = (uintptr_t)(exempt_end - exempt_start);
+    if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, off, len, &g_selector) != 0) {
+        perror("prctl PR_SYS_DISPATCH_ON");
+        return 2;
+    }
+
+    /* 1. ALLOW selector passes through */
+    g_selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+    pid_t p1 = (pid_t)do_exempt_getpid();
+    if (p1 <= 0 || g_hits != 0) return 3;
+
+    /* 2. BLOCK selector still exempts [off, off+len) */
+    g_selector = SYSCALL_DISPATCH_FILTER_BLOCK;
+    pid_t p2 = (pid_t)((exempt_fn_t)exempt_start)(SYS_getpid);
+    if (p2 != p1 || g_hits != 0) return 4;
+
+    /* 3. BLOCK selector traps non-exempt synthetic win32u syscall 0x1042 */
+    long ret = do_trapped_syscall(0x1042, 0x11223344L);
+    g_selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+    if (g_hits != 1) { fprintf(stderr, "hits=%d\n", g_hits); return 5; }
+    if (g_last_code != SYS_USER_DISPATCH) { fprintf(stderr, "code=%d\n", g_last_code); return 6; }
+    if (g_last_syscall != 0x1042) { fprintf(stderr, "syscall=%#x\n", g_last_syscall); return 7; }
+    if (g_last_arch != AUDIT_ARCH_X86_64) { fprintf(stderr, "arch=%#x\n", g_last_arch); return 8; }
+    if (g_last_addr == NULL) { fprintf(stderr, "addr=NULL\n"); return 9; }
+    if (g_last_r10 != 0x11223344LL) { fprintf(stderr, "r10=%#llx\n", g_last_r10); return 10; }
+    if ((unsigned long)ret != 0xCAFEBABEUL) { fprintf(stderr, "ret=%#lx\n", (unsigned long)ret); return 11; }
+
+    /* 4. Turn dispatch OFF */
+    if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, NULL) != 0) {
+        perror("prctl PR_SYS_DISPATCH_OFF");
+        return 12;
+    }
+    pid_t p3 = (pid_t)do_exempt_getpid();
+    if (p3 != p1 || g_hits != 1) return 13;
+
+    printf("LINUX_SUD_PRCTL_OK\n");
+    return 0;
+}
+CEOF
+gcc -O2 -Wall -Wextra -Werror "$WORK/sud_prctl.c" -o "$WORK/sud_prctl"
+"$WORK/sud_prctl"
+
+# --- 2. Wayland wl_shm (memfd_create + AF_UNIX SCM_RIGHTS) ---
+python3 -c '\''
+import mmap, os, socket, struct
+mfd = os.memfd_create("wl_shm_e9", os.MFD_CLOEXEC)
+os.ftruncate(mfd, 4096)
+mm = mmap.mmap(mfd, 4096)
+mm[:10] = b"WL_SHM_E9!"
+mm.close()
+s1, s2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+s1.sendmsg([b"w"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", mfd))])
+_, anc, _, _ = s2.recvmsg(16, socket.CMSG_SPACE(4))
+rfds = [struct.unpack("i", d[:4])[0] for lv, ct, d in anc if lv == socket.SOL_SOCKET and ct == socket.SCM_RIGHTS]
+assert len(rfds) == 1
+assert os.pread(rfds[0], 10, 0) == b"WL_SHM_E9!"
+os.close(rfds[0]); os.close(mfd); s1.close(); s2.close()
+print("WAYLAND_SHM_SCM_RIGHTS_OK")
+'\''
+
+# --- 3. GPU (if /dev/dri/renderD128 is R/W): DRM + /sys + dma-buf + EGL/GBM + Vulkan RADV ---
+if [ -r /dev/dri/renderD128 ] && [ -w /dev/dri/renderD128 ]; then
+	python3 -c '\''
+import ctypes, fcntl, mmap, os, socket, struct
+
+st = os.stat("/dev/dri/renderD128")
+assert os.major(st.st_rdev) == 226 and os.minor(st.st_rdev) == 128, (os.major(st.st_rdev), os.minor(st.st_rdev))
+assert os.path.exists("/sys/dev/char/226:128")
+assert os.path.exists("/sys/class/drm/renderD128")
+
+drm = ctypes.CDLL("libdrm.so.2")
+drm.drmGetDevices2.argtypes = [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
+drm.drmGetDevices2.restype = ctypes.c_int
+ndev = drm.drmGetDevices2(0, None, 0)
+assert ndev >= 1, f"drmGetDevices2={ndev}"
+print(f"drmGetDevices2={ndev}")
+
+fd = os.open("/dev/dri/renderD128", os.O_RDWR)
+name = ctypes.create_string_buffer(64)
+date = ctypes.create_string_buffer(64)
+desc = ctypes.create_string_buffer(64)
+class drm_version(ctypes.Structure):
+    _fields_ = [
+        ("version_major", ctypes.c_int), ("version_minor", ctypes.c_int),
+        ("version_patchlevel", ctypes.c_int), ("name_len", ctypes.c_size_t),
+        ("name", ctypes.c_void_p), ("date_len", ctypes.c_size_t),
+        ("date", ctypes.c_void_p), ("desc_len", ctypes.c_size_t),
+        ("desc", ctypes.c_void_p),
+    ]
+v = drm_version(0, 0, 0, 64, ctypes.addressof(name), 64, ctypes.addressof(date), 64, ctypes.addressof(desc))
+fcntl.ioctl(fd, 0xc0406400, v)
+dname = name.value.decode()
+assert dname == "amdgpu", dname
+print(f"DRM_VERSION={v.version_major}.{v.version_minor}.{v.version_patchlevel} driver={dname}")
+
+# AMDGPU_GEM_CREATE + PRIME_HANDLE_TO_FD (dma-buf) + SCM_RIGHTS
+class gem_create_in(ctypes.Structure):
+    _fields_ = [("bo_size", ctypes.c_uint64), ("alignment", ctypes.c_uint64),
+                ("domains", ctypes.c_uint64), ("domain_flags", ctypes.c_uint64)]
+gc = gem_create_in(4096, 4096, 2, 0)
+fcntl.ioctl(fd, 0xc0206440, gc)
+handle = struct.unpack_from("<I", bytes(gc), 0)[0]
+class drm_prime_handle(ctypes.Structure):
+    _fields_ = [("handle", ctypes.c_uint32), ("flags", ctypes.c_uint32), ("fd", ctypes.c_int32)]
+ph = drm_prime_handle(handle, 0x80000 | 0x2, -1)
+fcntl.ioctl(fd, 0xc00c642d, ph)
+dmabuf_fd = ph.fd
+assert dmabuf_fd >= 0 and not os.get_inheritable(dmabuf_fd)
+s1, s2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+s1.sendmsg([b"d"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", dmabuf_fd))])
+_, anc, _, _ = s2.recvmsg(16, socket.CMSG_SPACE(4))
+rfds = [struct.unpack("i", d[:4])[0] for lv, ct, d in anc if lv == socket.SOL_SOCKET and ct == socket.SCM_RIGHTS]
+assert len(rfds) == 1 and os.fstat(rfds[0]).st_size == 4096
+os.close(rfds[0]); os.close(dmabuf_fd); s1.close(); s2.close()
+class drm_gem_close(ctypes.Structure):
+    _fields_ = [("handle", ctypes.c_uint32), ("pad", ctypes.c_uint32)]
+fcntl.ioctl(fd, 0x40086409, drm_gem_close(handle, 0))
+print("DMABUF_PRIME_SCM_RIGHTS_OK")
+
+# Mesa EGL/GBM (radeonsi / AMD Radeon)
+gbm = ctypes.CDLL("libgbm.so.1")
+egl = ctypes.CDLL("libEGL.so.1")
+gles = ctypes.CDLL("libGLESv2.so.2")
+gbm.gbm_create_device.argtypes = [ctypes.c_int]
+gbm.gbm_create_device.restype = ctypes.c_void_p
+gbm.gbm_device_get_backend_name.argtypes = [ctypes.c_void_p]
+gbm.gbm_device_get_backend_name.restype = ctypes.c_char_p
+gbm.gbm_device_destroy.argtypes = [ctypes.c_void_p]
+egl.eglGetPlatformDisplay.argtypes = [ctypes.c_uint, ctypes.c_void_p, ctypes.POINTER(ctypes.c_ssize_t)]
+egl.eglGetPlatformDisplay.restype = ctypes.c_void_p
+egl.eglInitialize.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+egl.eglInitialize.restype = ctypes.c_uint
+egl.eglBindAPI.argtypes = [ctypes.c_uint]
+egl.eglBindAPI.restype = ctypes.c_uint
+egl.eglChooseConfig.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_void_p), ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+egl.eglChooseConfig.restype = ctypes.c_uint
+egl.eglCreateContext.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+egl.eglCreateContext.restype = ctypes.c_void_p
+egl.eglMakeCurrent.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+egl.eglMakeCurrent.restype = ctypes.c_uint
+egl.eglTerminate.argtypes = [ctypes.c_void_p]
+gles.glGetString.argtypes = [ctypes.c_uint]
+gles.glGetString.restype = ctypes.c_char_p
+
+gdev = gbm.gbm_create_device(fd)
+assert gdev and gbm.gbm_device_get_backend_name(gdev) == b"drm"
+dpy = egl.eglGetPlatformDisplay(0x31D7, gdev, None)
+assert dpy
+maj, minv = ctypes.c_int(), ctypes.c_int()
+assert egl.eglInitialize(dpy, ctypes.byref(maj), ctypes.byref(minv))
+assert egl.eglBindAPI(0x30A0)
+cfg_attrs = (ctypes.c_int * 3)(0x3040, 0x0004, 0x3038)
+cfg = ctypes.c_void_p(); ncfg = ctypes.c_int()
+assert egl.eglChooseConfig(dpy, cfg_attrs, ctypes.byref(cfg), 1, ctypes.byref(ncfg)) and ncfg.value >= 1
+ctx_attrs = (ctypes.c_int * 3)(0x3098, 2, 0x3038)
+ctx = egl.eglCreateContext(dpy, cfg, None, ctx_attrs)
+assert ctx and egl.eglMakeCurrent(dpy, None, None, ctx)
+rend = gles.glGetString(0x1F01).decode()
+ver = gles.glGetString(0x1F02).decode()
+print(f"EGL_GBM_RENDERER={rend} ({ver})")
+assert "radeonsi" in rend and "AMD Radeon" in rend, rend
+egl.eglMakeCurrent(dpy, None, None, None)
+egl.eglTerminate(dpy)
+gbm.gbm_device_destroy(gdev)
+os.close(fd)
+'\''
+	vkout=$(vulkaninfo --summary)
+	echo "$vkout" | grep -E "deviceName|driverID|apiVersion|driverVersion" | head -n 12
+	echo "$vkout" | grep -q "DRIVER_ID_MESA_RADV"
+	echo "$vkout" | grep -q "AMD Radeon"
+	echo "VULKAN_RADV_OK"
+else
+	echo "GPU /dev/dri/renderD128 not R/W; skipping live GPU checks"
+fi
+echo "E9_STAGE_OK"
+'
+	echo "Stage E9 PASS"
 fi
 
 echo "ECOSYSTEM_TEST_PASS"

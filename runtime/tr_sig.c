@@ -311,6 +311,78 @@ deliver_deferred_signal(struct sud_uframe *uf)
 	uf->rdx = (uint64_t)(uintptr_t)&frame->uc;
 }
 
+int
+deliver_sud_sigsys(struct sud_uframe *uf)
+{
+	struct linux_sigaction act;
+	k_memcpy(&act, &g_sigactions[L_SIGSYS], sizeof(act));
+	if (act.sa_handler <= 1ULL) {
+		int64_t pid = dfly_syscall0(DFLY_SYS_getpid);
+		dfly_syscall2(DFLY_SYS_kill, (uint64_t)pid, 12 /* SIGSYS */);
+		return 1;
+	}
+	if (act.sa_flags & L_SA_RESETHAND)
+		g_sigactions[L_SIGSYS].sa_handler = 0;
+
+	struct dfly_sigset curmask, newmask;
+	k_bzero(&curmask, sizeof(curmask));
+	dfly_syscall3(DFLY_SYS_sigprocmask, DFLY_SIG_BLOCK, 0,
+	    (uint64_t)(uintptr_t)&curmask);
+
+	uint64_t block_l = act.sa_mask;
+	if (!(act.sa_flags & L_SA_NODEFER))
+		block_l |= (1ULL << (L_SIGSYS - 1));
+	linux_sigset_to_dfly(block_l, &newmask);
+	dfly_syscall3(DFLY_SYS_sigprocmask, DFLY_SIG_BLOCK,
+	    (uint64_t)(uintptr_t)&newmask, 0);
+
+	uint64_t top = choose_guest_sigstack(uf->rsp, &act);
+	uint64_t faddr = (top - sizeof(struct linux_rt_sigframe)) & ~15ULL;
+	faddr -= 8ULL;
+	struct linux_rt_sigframe *frame =
+	    (struct linux_rt_sigframe *)(uintptr_t)faddr;
+	k_bzero(frame, sizeof(*frame));
+
+	frame->pretcode = act.sa_restorer;
+	frame->info.si_signo = L_SIGSYS;
+	frame->info.si_errno = 0;
+	frame->info.si_code = L_SYS_USER_DISPATCH;
+	uint64_t call_addr = uf->rip;
+	int32_t sys_nr = (int32_t)uf->rax;
+	uint32_t arch = L_AUDIT_ARCH_X86_64;
+	k_memcpy(frame->info.data + 0, &call_addr, 8);
+	k_memcpy(frame->info.data + 8, &sys_nr, 4);
+	k_memcpy(frame->info.data + 12, &arch, 4);
+
+	frame->uc.uc_stack.ss_sp = gs_read_u64(48);
+	frame->uc.uc_stack.ss_size = gs_read_u64(56);
+	frame->uc.uc_stack.ss_flags = gs_read_i32_64();
+	frame->uc.uc_sigmask = dfly_sigset_to_linux(&curmask);
+
+	struct linux_sigcontext *sc = &frame->uc.uc_mcontext;
+	sc->r8 = uf->r8;     sc->r9 = uf->r9;
+	sc->r10 = uf->r10;   sc->r11 = uf->rflags;
+	sc->r12 = uf->r12;   sc->r13 = uf->r13;
+	sc->r14 = uf->r14;   sc->r15 = uf->r15;
+	sc->rdi = uf->rdi;   sc->rsi = uf->rsi;
+	sc->rbp = uf->rbp;   sc->rbx = uf->rbx;
+	sc->rdx = uf->rdx;   sc->rax = uf->rax;
+	sc->rcx = uf->rip;   sc->rsp = uf->rsp;
+	sc->rip = uf->rip;   sc->eflags = uf->rflags;
+	sc->oldmask = frame->uc.uc_sigmask;
+	sc->fpstate = (uint64_t)(uintptr_t)frame->fpstate;
+
+	frame->magic = MAGIC_SUD_UF;
+	k_memcpy(&frame->orig_uf, uf, sizeof(*uf));
+
+	uf->rip = act.sa_handler;
+	uf->rsp = faddr;
+	uf->rdi = L_SIGSYS;
+	uf->rsi = (uint64_t)(uintptr_t)&frame->info;
+	uf->rdx = (uint64_t)(uintptr_t)&frame->uc;
+	return 1;
+}
+
 int64_t
 handle_rt_sigaction(uint64_t lsig, uint64_t act_ptr, uint64_t oldact_ptr,
     uint64_t sigsetsize)

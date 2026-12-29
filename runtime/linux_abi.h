@@ -537,6 +537,14 @@ struct linux_clone_args {
 #define L_PR_SET_NAME		15
 #define L_PR_GET_NAME		16
 #define L_PR_SET_NO_NEW_PRIVS	38
+#define L_PR_SET_SYSCALL_USER_DISPATCH	59
+#define L_PR_SYS_DISPATCH_OFF	0
+#define L_PR_SYS_DISPATCH_ON	1
+#define L_SYSCALL_DISPATCH_FILTER_ALLOW	0
+#define L_SYSCALL_DISPATCH_FILTER_BLOCK	1
+#define L_SIGSYS		31
+#define L_SYS_USER_DISPATCH	2
+#define L_AUDIT_ARCH_X86_64	0xc000003eU
 #define L_PR_SET_VMA		0x53564d41U
 
 /* Linux epoll constants */

@@ -837,7 +837,12 @@ struct host_tls {
 	uint64_t	guest_ss_sp;	/* offset 48 */
 	uint64_t	guest_ss_size;	/* offset 56 */
 	int32_t		guest_ss_flags;	/* offset 64 */
-	int32_t		pad2;
+	int32_t		pad2;		/* offset 68 */
+	uint64_t	sud_off;	/* offset 72 */
+	uint64_t	sud_len;	/* offset 80 */
+	uint64_t	sud_selector;	/* offset 88 */
+	uint32_t	sud_enabled;	/* offset 96 */
+	uint32_t	pad3;		/* offset 100 */
 };
 
 #endif /* !_DFLY_SYSCALL_H_ */
