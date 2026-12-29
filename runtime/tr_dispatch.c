@@ -220,28 +220,9 @@ sud_handle_syscall(struct sud_uframe *uf)
 		    uf->rdi, uf->rsi, dflags));
 		break;
 	}
-	case L_SYS_madvise: {
-		int32_t adv = (int32_t)uf->rdx;
-		switch (adv) {
-		case 0:  /* MADV_NORMAL */
-		case 1:  /* MADV_RANDOM */
-		case 2:  /* MADV_SEQUENTIAL */
-		case 3:  /* MADV_WILLNEED */
-		case 14: /* MADV_HUGEPAGE */
-		case 15: /* MADV_NOHUGEPAGE */
-		case 16: /* MADV_DONTDUMP */
-		case 17: /* MADV_DODUMP */
-			ret = 0;
-			break;
-		default:
-			/* MADV_DONTNEED(4), MADV_FREE(8), etc.: do NOT return fake 0;
-			 * Go runtime.sysUnusedOS falls back to MAP_FIXED|MAP_ANON mmap
-			 * which both releases RAM and guarantees zeroed pages on reuse. */
-			ret = -L_ENOSYS;
-			break;
-		}
+	case L_SYS_madvise:
+		ret = handle_madvise(uf->rdi, uf->rsi, (int32_t)uf->rdx);
 		break;
-	}
 	case L_SYS_dup:
 		ret = bsd_neg_to_linux(dfly_syscall1(DFLY_SYS_dup, uf->rdi));
 		break;

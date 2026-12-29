@@ -417,6 +417,200 @@ handle_munmap(uint64_t addr, uint64_t len)
 	return r;
 }
 
+static uint64_t
+parse_hex_tok(const char *s)
+{
+	uint64_t v = 0;
+	if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
+		s += 2;
+	while (*s != 0) {
+		char c = *s++;
+		if (c >= '0' && c <= '9')
+			v = (v << 4) | (uint64_t)(c - '0');
+		else if (c >= 'a' && c <= 'f')
+			v = (v << 4) | (uint64_t)(c - 'a' + 10);
+		else if (c >= 'A' && c <= 'F')
+			v = (v << 4) | (uint64_t)(c - 'A' + 10);
+		else
+			break;
+	}
+	return v;
+}
+
+static int64_t
+parse_dec_tok(const char *s)
+{
+	int64_t v = 0;
+	int neg = 0;
+	if (*s == '-') {
+		neg = 1;
+		s++;
+	}
+	while (*s >= '0' && *s <= '9')
+		v = v * 10 + (int64_t)(*s++ - '0');
+	return neg ? -v : v;
+}
+
+struct madv_range {
+	uint64_t	start;
+	uint64_t	len;
+	uint32_t	prot;
+	int		is_priv_anon;
+};
+
+static void
+madv_parse_map_line(char *line, uint64_t req_lo, uint64_t req_hi,
+    struct madv_range *out, int *nout, int max_out)
+{
+	if (*nout >= max_out)
+		return;
+	char *toks[12];
+	int nt = 0;
+	char *p = line;
+	while (*p != 0 && nt < 12) {
+		while (*p == ' ' || *p == '\t')
+			p++;
+		if (*p == 0)
+			break;
+		toks[nt++] = p;
+		while (*p != 0 && *p != ' ' && *p != '\t')
+			p++;
+		if (*p != 0)
+			*p++ = 0;
+	}
+	if (nt < 12)
+		return;
+	uint64_t e_start = parse_hex_tok(toks[0]);
+	uint64_t e_end = parse_hex_tok(toks[1]);
+	if (e_end <= e_start)
+		return;
+	uint64_t ov_lo = (e_start > req_lo) ? e_start : req_lo;
+	uint64_t ov_hi = (e_end < req_hi) ? e_end : req_hi;
+	if (ov_hi <= ov_lo)
+		return;
+	uint32_t prot = 0;
+	if (toks[5][0] == 'r') prot |= 1;
+	if (toks[5][1] == 'w') prot |= 2;
+	if (toks[5][2] == 'x') prot |= 4;
+	int64_t ref_count = parse_dec_tok(toks[6]);
+	const char *type = toks[11];
+	int is_priv_anon = (ref_count <= 1) &&
+	    (k_streq(type, "default") || k_streq(type, "swap") ||
+	     k_streq(type, "none"));
+	out[*nout].start = ov_lo;
+	out[*nout].len = ov_hi - ov_lo;
+	out[*nout].prot = prot;
+	out[*nout].is_priv_anon = is_priv_anon;
+	(*nout)++;
+}
+
+int64_t
+handle_madvise(uint64_t addr, uint64_t len, int32_t adv)
+{
+	if ((addr & 4095ULL) != 0)
+		return -L_EINVAL;
+	if (len == 0)
+		return 0;
+	uint64_t rlen = (len + 4095ULL) & ~4095ULL;
+	if (rlen < len || addr + rlen < addr)
+		return -L_EINVAL;
+
+	switch (adv) {
+	case 0:  /* MADV_NORMAL */
+	case 1:  /* MADV_RANDOM */
+	case 2:  /* MADV_SEQUENTIAL */
+	case 3:  /* MADV_WILLNEED */
+	case 12: /* MADV_MERGEABLE */
+	case 13: /* MADV_UNMERGEABLE */
+	case 14: /* MADV_HUGEPAGE */
+	case 15: /* MADV_NOHUGEPAGE */
+	case 16: /* MADV_DONTDUMP */
+	case 17: /* MADV_DODUMP */
+		return 0;
+	case 8:  /* MADV_FREE */
+		return bsd_neg_to_linux(dfly_syscall3(DFLY_SYS_madvise,
+		    addr, rlen, 5 /* DFLY MADV_FREE */));
+	case 4: { /* MADV_DONTNEED */
+		uint64_t end = addr + rlen;
+		int overlaps_shared = 0;
+		if (__atomic_load_n(&g_shm_count, __ATOMIC_ACQUIRE) > 0) {
+			shm_lock();
+			for (int i = 0; i < SHARED_MMAP_MAX; i++) {
+				if (!g_shared_mmaps[i].in_use)
+					continue;
+				uint64_t s = g_shared_mmaps[i].addr;
+				uint64_t e = s + g_shared_mmaps[i].len;
+				if (addr < e && s < end) {
+					overlaps_shared = 1;
+					break;
+				}
+			}
+			shm_unlock();
+		}
+		if (overlaps_shared) {
+			dfly_syscall3(DFLY_SYS_madvise, addr, rlen, 4);
+			return 0;
+		}
+		int64_t mfd = dfly_syscall3(DFLY_SYS_open,
+		    (uint64_t)(uintptr_t)"/proc/curproc/map",
+		    DFLY_O_RDONLY | DFLY_O_CLOEXEC, 0);
+		if (mfd < 0) {
+			dfly_syscall3(DFLY_SYS_madvise, addr, rlen, 4);
+			return 0;
+		}
+		struct madv_range ranges[64];
+		int nranges = 0;
+		char rbuf[2048];
+		char line[512];
+		size_t lpos = 0;
+		int overflow = 0;
+		for (;;) {
+			int64_t n = dfly_syscall3(DFLY_SYS_read, (uint64_t)mfd,
+			    (uint64_t)(uintptr_t)rbuf, sizeof(rbuf));
+			if (n <= 0)
+				break;
+			for (int64_t i = 0; i < n; i++) {
+				char c = rbuf[i];
+				if (c == '\n') {
+					line[lpos] = 0;
+					madv_parse_map_line(line, addr, end,
+					    ranges, &nranges, 64);
+					lpos = 0;
+					if (nranges >= 64) {
+						overflow = 1;
+						break;
+					}
+				} else if (lpos + 1 < sizeof(line)) {
+					line[lpos++] = c;
+				}
+			}
+			if (overflow)
+				break;
+		}
+		if (!overflow && lpos > 0) {
+			line[lpos] = 0;
+			madv_parse_map_line(line, addr, end,
+			    ranges, &nranges, 64);
+		}
+		dfly_syscall1(DFLY_SYS_close, (uint64_t)mfd);
+		for (int i = 0; i < nranges; i++) {
+			if (ranges[i].is_priv_anon) {
+				dfly_syscall7(DFLY_SYS_mmap, ranges[i].start,
+				    ranges[i].len, ranges[i].prot,
+				    DFLY_MAP_PRIVATE | DFLY_MAP_ANON |
+				    DFLY_MAP_FIXED, (uint64_t)-1, 0, 0);
+			} else {
+				dfly_syscall3(DFLY_SYS_madvise, ranges[i].start,
+				    ranges[i].len, 4);
+			}
+		}
+		return 0;
+	}
+	default:
+		return -L_ENOSYS;
+	}
+}
+
 void
 tr_mmap_on_close(int fd)
 {

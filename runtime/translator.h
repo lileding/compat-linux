@@ -69,6 +69,7 @@ int64_t handle_mmap(uint64_t addr, uint64_t len, uint64_t prot,
 int64_t handle_munmap(uint64_t addr, uint64_t len);
 int64_t handle_mremap(uint64_t old_addr, uint64_t old_size, uint64_t new_size,
     uint64_t flags);
+int64_t handle_madvise(uint64_t addr, uint64_t len, int32_t adv);
 void tr_mmap_on_close(int fd);
 int64_t handle_brk(uint64_t req);
 int64_t handle_sysinfo(uint64_t ptr);

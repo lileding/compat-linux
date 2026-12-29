@@ -1,0 +1,426 @@
+#!/bin/sh
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPO_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+CL="${COMPAT_LINUX_BIN:-$REPO_DIR/build/compat-linux}"
+TC_ROOT="${1:-$REPO_DIR/build/toolchain-root}"
+TRIXIE_ROOT="$REPO_DIR/build/trixie-root"
+TRIXIE_CACHE="$REPO_DIR/build/debootstrap-trixie-cache"
+MIRROR="${DEBIAN_MIRROR:-https://deb.debian.org/debian}"
+ONLY="${ONLY:-all}"
+FRESH="${FRESH:-0}"
+CLEAN_ENV_PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+
+if [ ! -x "$CL" ]; then
+	echo "error: compat-linux binary not found: $CL" >&2
+	exit 1
+fi
+if [ ! -f "$TC_ROOT/usr/sbin/debootstrap" ] || [ ! -x "$TC_ROOT/usr/bin/dash" ]; then
+	echo "error: debootstrap/dash missing in $TC_ROOT" >&2
+	exit 1
+fi
+
+TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/compat-linux-eco.XXXXXX")
+trap 'rm -rf "$TMPDIR"' EXIT INT TERM
+
+want_stage() {
+	[ "$ONLY" = "all" ] || [ "$ONLY" = "$1" ]
+}
+
+check_no_unimpl() {
+	label="$1"
+	errfile="$2"
+	if grep -q "UNIMPLEMENTED" "$errfile"; then
+		echo "FAIL: UNIMPLEMENTED syscall during $label:" >&2
+		grep "UNIMPLEMENTED" "$errfile" >&2
+		exit 1
+	fi
+}
+
+run_stage_cmd() {
+	label="$1"
+	errfile="$2"
+	shift 2
+	if ! "$@" 2>"$errfile"; then
+		echo "FAIL: $label exited non-zero:" >&2
+		cat "$errfile" >&2
+		exit 1
+	fi
+	check_no_unimpl "$label" "$errfile"
+}
+
+ensure_host_user_in_root() {
+	huid=$(id -u)
+	hgid=$(id -g)
+	if ! grep -q ":x:${hgid}:" "$TRIXIE_ROOT/etc/group"; then
+		echo "pgtest:x:${hgid}:" >> "$TRIXIE_ROOT/etc/group"
+	fi
+	if ! grep -q ":x:${huid}:" "$TRIXIE_ROOT/etc/passwd"; then
+		echo "pgtest:x:${huid}:${hgid}:pgtest:/tmp:/bin/sh" >> "$TRIXIE_ROOT/etc/passwd"
+	fi
+}
+
+ensure_trixie_base() {
+	if [ "$FRESH" = "1" ]; then
+		rm -rf "$TRIXIE_ROOT"
+	fi
+	if [ -f "$TRIXIE_ROOT/.trixie_ready" ]; then
+		return 0
+	fi
+
+	mkdir -p "$TRIXIE_CACHE"
+	rm -rf "$TRIXIE_ROOT"
+
+	# Wrap in_target's "PATH=... eval ..." in a subshell because POSIX dash
+	# persists assignments preceding the special builtin eval.
+	mkdir -p "$TMPDIR/ds"
+	ln -s "$TC_ROOT/usr/share/debootstrap/scripts" "$TMPDIR/ds/scripts"
+	python3 -c '
+import sys
+s = open(sys.argv[1]).read()
+s = s.replace(
+    "if ! PATH=/sbin:/usr/sbin:/bin:/usr/bin eval \"$CHROOT_CMD \\\"\\$@\\\"\" 2>/dev/null; then",
+    "if ! (PATH=/sbin:/usr/sbin:/bin:/usr/bin eval \"$CHROOT_CMD \\\"\\$@\\\"\") 2>/dev/null; then",
+).replace(
+    "if ! PATH=/sbin:/usr/sbin:/bin:/usr/bin eval \"$CHROOT_CMD \\\"\\$@\\\"\"; then",
+    "if ! (PATH=/sbin:/usr/sbin:/bin:/usr/bin eval \"$CHROOT_CMD \\\"\\$@\\\"\"); then",
+)
+assert s.count("(PATH=/sbin:/usr/sbin:/bin:/usr/bin eval ") == 2
+open(sys.argv[2], "w").write(s)
+' "$TC_ROOT/usr/share/debootstrap/functions" "$TMPDIR/ds/functions"
+
+	echo "=== Bootstrap Debian 13 (trixie, minbase) ==="
+	env -i PATH="$TC_ROOT/usr/sbin:$TC_ROOT/usr/bin:$TC_ROOT/sbin:$TC_ROOT/bin" \
+		HOME="${HOME:-/}" DEBOOTSTRAP_DIR="$TMPDIR/ds" \
+		"$CL" -r "$TC_ROOT" -F "$TC_ROOT/bin/dash" "$TC_ROOT/usr/sbin/debootstrap" \
+		--variant=minbase --arch=amd64 \
+		--cache-dir="$TRIXIE_CACHE" \
+		--keyring="$TC_ROOT/usr/share/keyrings/debian-archive-keyring.gpg" \
+		trixie "$TRIXIE_ROOT" "$MIRROR" >"$TMPDIR/deboot.out" 2>"$TMPDIR/deboot.err"
+
+	grep -q "I: Base system installed successfully." "$TMPDIR/deboot.out"
+	if grep -q "Failure while configuring" "$TMPDIR/deboot.out"; then
+		echo "FAIL: package configure failed during trixie debootstrap" >&2
+		cat "$TMPDIR/deboot.out" >&2
+		exit 1
+	fi
+	if grep -q "UNIMPLEMENTED" "$TMPDIR/deboot.err" "$TMPDIR/deboot.out" \
+		"$TRIXIE_ROOT/var/log/bootstrap.log"; then
+		echo "FAIL: UNIMPLEMENTED syscall during trixie debootstrap" >&2
+		grep "UNIMPLEMENTED" "$TMPDIR/deboot.err" "$TMPDIR/deboot.out" \
+			"$TRIXIE_ROOT/var/log/bootstrap.log" >&2
+		exit 1
+	fi
+	mkdir -p "$TRIXIE_ROOT/tmp"
+	chmod 1777 "$TRIXIE_ROOT/tmp"
+	touch "$TRIXIE_ROOT/.trixie_ready"
+	echo "Debian 13 (trixie) bootstrap OK"
+}
+
+ensure_eco_pkgs() {
+	if [ -f "$TRIXIE_ROOT/.eco_pkgs_ready" ]; then
+		return 0
+	fi
+	echo "=== Install ecosystem packages in trixie (postgresql, nodejs, golang-go, rustc) ==="
+	env -i PATH="$CLEAN_ENV_PATH" HOME=/root \
+		"$CL" -C "$TRIXIE_ROOT" -F /bin/sh -c 'set -eu
+apt-get update
+DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+	postgresql nodejs golang-go rustc gcc libc6-dev ca-certificates
+test -z "$(dpkg --audit)"
+' 2>"$TMPDIR/apt.err"
+	check_no_unimpl "apt-get install ecosystem packages" "$TMPDIR/apt.err"
+	chmod 1777 "$TRIXIE_ROOT/tmp"
+	touch "$TRIXIE_ROOT/.eco_pkgs_ready"
+	echo "Ecosystem packages installed OK"
+}
+
+ensure_trixie_base
+
+if want_stage e1; then
+	echo "=== Stage E1: Debian 13 (trixie) + glibc 2.41 Base Health ==="
+	env -i PATH="$CLEAN_ENV_PATH" HOME=/root \
+		"$CL" -C "$TRIXIE_ROOT" -F /bin/sh -c 'set -eu
+rel=$(uname -r)
+echo "uname -r: $rel"
+test "$rel" = "6.18.0-compat-linux"
+gver=$(ldd --version | head -n 1)
+echo "glibc: $gver"
+echo "$gver" | grep -Eq "2\.(4[0-9]|[5-9][0-9])"
+test -z "$(dpkg --audit)"
+pkgcnt=$(dpkg-query -W -f="\${Status}\n" | grep -c "^install ok installed$")
+echo "dpkg ok: $pkgcnt packages installed"
+[ "$pkgcnt" -ge 70 ]
+apt-get check >/dev/null
+' 2>"$TMPDIR/e1.err"
+	check_no_unimpl "Stage E1" "$TMPDIR/e1.err"
+	echo "Stage E1 PASS"
+fi
+
+if want_stage e2 || want_stage e3 || want_stage e4; then
+	ensure_eco_pkgs
+fi
+
+if want_stage e2; then
+	echo "=== Stage E2: PostgreSQL Server + Concurrent Client Transactions ==="
+	ensure_host_user_in_root
+	run_stage_cmd "Stage E2 (PostgreSQL)" "$TMPDIR/e2.err" \
+		env -i PATH="$CLEAN_ENV_PATH" HOME=/tmp \
+		"$CL" -C "$TRIXIE_ROOT" /bin/sh -c 'set -eu
+PGBIN=$(echo /usr/lib/postgresql/*/bin)
+test -x "$PGBIN/initdb"
+test -x "$PGBIN/pg_ctl"
+test -x "$PGBIN/psql"
+WORK="/tmp/pgtest.$$"
+PGDATA="$WORK/data"
+mkdir -p "$WORK" "$WORK/sock"
+cleanup() {
+	if [ -f "$PGDATA/postmaster.pid" ]; then
+		"$PGBIN/pg_ctl" -D "$PGDATA" -m immediate stop >/dev/null 2>&1 || true
+	fi
+	rm -rf "$WORK"
+}
+trap cleanup EXIT INT TERM
+
+"$PGBIN/initdb" -D "$PGDATA" -A trust --no-locale -E UTF8 >/dev/null
+"$PGBIN/pg_ctl" -D "$PGDATA" -l "$WORK/pg.log" \
+	-o "-k $WORK/sock -h 127.0.0.1 -p 55432 -c shared_buffers=16MB -c max_connections=20" \
+	start >/dev/null
+
+PSQL="$PGBIN/psql -h 127.0.0.1 -p 55432 -d postgres -v ON_ERROR_STOP=1 -At"
+"$PGBIN/psql" -h 127.0.0.1 -p 55432 -d postgres -v ON_ERROR_STOP=1 -q <<SQL
+CREATE TABLE items(id int PRIMARY KEY, grp int NOT NULL, val text NOT NULL);
+INSERT INTO items SELECT g, g % 5, '\''row_'\'' || g FROM generate_series(1, 500) AS g;
+SQL
+
+cnt=$($PSQL -c "SELECT count(*) FROM items;")
+test "$cnt" = "500"
+$PSQL -c "BEGIN; DELETE FROM items WHERE grp = 0; ROLLBACK;" >/dev/null
+cnt2=$($PSQL -c "SELECT count(*) FROM items;")
+test "$cnt2" = "500"
+gcnt=$($PSQL -c "SELECT count(*) FROM (SELECT grp, count(*) FROM items GROUP BY grp) t;")
+test "$gcnt" = "5"
+
+# 4 concurrent clients across TCP loopback and Unix socket
+$PSQL -c "SELECT sum(id) FROM items;" >"$WORK/c1" & p1=$!
+"$PGBIN/psql" -h "$WORK/sock" -p 55432 -d postgres -v ON_ERROR_STOP=1 -At -c "SELECT sum(id) FROM items;" >"$WORK/c2" & p2=$!
+$PSQL -c "SELECT count(*) FROM items WHERE grp = 3;" >"$WORK/c3" & p3=$!
+"$PGBIN/psql" -h "$WORK/sock" -p 55432 -d postgres -v ON_ERROR_STOP=1 -At -c "SELECT count(*) FROM items WHERE grp = 4;" >"$WORK/c4" & p4=$!
+wait "$p1" "$p2" "$p3" "$p4"
+test "$(cat "$WORK/c1")" = "125250"
+test "$(cat "$WORK/c2")" = "125250"
+test "$(cat "$WORK/c3")" = "100"
+test "$(cat "$WORK/c4")" = "100"
+
+"$PGBIN/pg_ctl" -D "$PGDATA" -m fast stop >/dev/null
+echo "PostgreSQL OK (ver=$("$PGBIN/postgres" --version))"
+'
+	echo "Stage E2 PASS"
+fi
+
+if want_stage e3; then
+	echo "=== Stage E3: Node.js (V8 JIT + crypto + worker_threads + HTTP) ==="
+	run_stage_cmd "Stage E3 (Node.js)" "$TMPDIR/e3.err" \
+		env -i PATH="$CLEAN_ENV_PATH" HOME=/tmp \
+		"$CL" -C "$TRIXIE_ROOT" /bin/sh -c 'set -eu
+WORK="/tmp/nodetest.$$"
+mkdir -p "$WORK"
+trap "rm -rf $WORK" EXIT INT TERM
+cat > "$WORK/test.js" <<'\''JSEOF'\''
+const assert = require("assert");
+const crypto = require("crypto");
+const http = require("http");
+const cp = require("child_process");
+const { Worker, isMainThread, workerData, parentPort } = require("worker_threads");
+
+if (!isMainThread) {
+  parentPort.postMessage(workerData * workerData);
+} else {
+  (async () => {
+    // 1. V8 JIT hot loop
+    let sum = 0;
+    for (let i = 1; i <= 500000; i++) sum += i;
+    assert.strictEqual(sum, 125000250000);
+
+    // 2. crypto hash + RSA-2048 sign/verify
+    const h = crypto.createHash("sha256").update("compat-linux").digest("hex");
+    assert.strictEqual(h.length, 64);
+    const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const sig = crypto.sign("sha256", Buffer.from("hello618"), privateKey);
+    assert.strictEqual(crypto.verify("sha256", Buffer.from("hello618"), publicKey, sig), true);
+
+    // 3. child_process
+    const co = cp.execFileSync("/bin/echo", ["NODE_CHILD_OK"], { encoding: "utf8" }).trim();
+    assert.strictEqual(co, "NODE_CHILD_OK");
+
+    // 4. worker_threads (4 parallel workers)
+    const vals = await Promise.all([2, 3, 4, 5].map((n) => new Promise((res, rej) => {
+      const w = new Worker(__filename, { workerData: n });
+      w.once("message", res);
+      w.once("error", rej);
+    })));
+    assert.deepStrictEqual(vals, [4, 9, 16, 25]);
+
+    // 5. HTTP loopback server + 5 concurrent requests
+    const server = http.createServer((req, res) => {
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end("ok:" + req.url);
+    });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const port = server.address().port;
+    const bodies = await Promise.all([0, 1, 2, 3, 4].map((i) => new Promise((res, rej) => {
+      http.get("http://127.0.0.1:" + port + "/" + i, (resp) => {
+        let b = "";
+        resp.on("data", (c) => b += c);
+        resp.on("end", () => res(b));
+      }).on("error", rej);
+    })));
+    server.close();
+    assert.deepStrictEqual(bodies, ["ok:/0", "ok:/1", "ok:/2", "ok:/3", "ok:/4"]);
+    console.log("NODE_STAGE_OK " + process.version);
+  })().catch((e) => { console.error(e); process.exit(1); });
+}
+JSEOF
+/usr/bin/node "$WORK/test.js"
+'
+	echo "Stage E3 PASS"
+fi
+
+if want_stage e4; then
+	echo "=== Stage E4: Go (goroutines + net/http + exec) & Rust (threads + TCP) ==="
+	run_stage_cmd "Stage E4 (Go + Rust)" "$TMPDIR/e4.err" \
+		env -i PATH="$CLEAN_ENV_PATH" HOME=/tmp \
+		"$CL" -C "$TRIXIE_ROOT" /bin/sh -c 'set -eu
+WORK="/tmp/gorust.$$"
+mkdir -p "$WORK/gopath" "$WORK/gocache" "$WORK/goapp"
+trap "rm -rf $WORK" EXIT INT TERM
+export GOPATH="$WORK/gopath" GOCACHE="$WORK/gocache" TMPDIR="$WORK" CGO_ENABLED=0
+
+cat > "$WORK/goapp/go.mod" <<EOF
+module example.com/eco
+go 1.21
+EOF
+cat > "$WORK/goapp/main.go" <<EOF
+package main
+
+import (
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os/exec"
+	"strings"
+	"sync"
+)
+
+func main() {
+	out, err := exec.Command("/bin/echo", "GO_EXEC_OK").Output()
+	if err != nil || strings.TrimSpace(string(out)) != "GO_EXEC_OK" {
+		panic(fmt.Sprintf("exec failed: %v %q", err, string(out)))
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		panic(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "go:%s", r.URL.Path)
+	})}
+	go srv.Serve(ln)
+	defer srv.Close()
+
+	ch := make(chan string, 8)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			resp, err := http.Get(fmt.Sprintf("http://%s/%d", ln.Addr().String(), id))
+			if err != nil {
+				panic(err)
+			}
+			b, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if err != nil {
+				panic(err)
+			}
+			ch <- string(b)
+		}(i)
+	}
+	wg.Wait()
+	close(ch)
+	n := 0
+	for s := range ch {
+		if !strings.HasPrefix(s, "go:/") {
+			panic("bad resp: " + s)
+		}
+		n++
+	}
+	if n != 8 {
+		panic("expected 8 responses")
+	}
+	fmt.Println("GO_STAGE_OK")
+}
+EOF
+(cd "$WORK/goapp" && go build -o "$WORK/goapp_bin" .)
+gout=$("$WORK/goapp_bin")
+test "$gout" = "GO_STAGE_OK"
+echo "$gout"
+
+cat > "$WORK/rust_test.rs" <<EOF
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+
+fn main() {
+    let pair = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let p = Arc::clone(&pair);
+        handles.push(thread::spawn(move || {
+            let (lock, cvar) = &*p;
+            let mut count = lock.lock().unwrap();
+            *count += 1;
+            if *count == 4 {
+                cvar.notify_all();
+            }
+        }));
+    }
+    {
+        let (lock, cvar) = &*pair;
+        let mut count = lock.lock().unwrap();
+        while *count < 4 {
+            count = cvar.wait(count).unwrap();
+        }
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 32];
+        let n = stream.read(&mut buf).unwrap();
+        stream.write_all(&buf[..n]).unwrap();
+    });
+    let mut cli = TcpStream::connect(addr).unwrap();
+    cli.write_all(b"RUST_TCP_OK").unwrap();
+    let mut rbuf = [0u8; 32];
+    let n = cli.read(&mut rbuf).unwrap();
+    assert_eq!(&rbuf[..n], b"RUST_TCP_OK");
+    srv.join().unwrap();
+    println!("RUST_STAGE_OK");
+}
+EOF
+rustc -O "$WORK/rust_test.rs" -o "$WORK/rust_test"
+rout=$("$WORK/rust_test")
+test "$rout" = "RUST_STAGE_OK"
+echo "$rout"
+'
+	echo "Stage E4 PASS"
+fi
+
+echo "ECOSYSTEM_TEST_PASS"

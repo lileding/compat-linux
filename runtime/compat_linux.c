@@ -531,7 +531,7 @@ usage(const char *prog, FILE *out)
 	    "Usage: %s [-r <sysroot> | -C <dir>] [-F] [-B <path>] [-a <argv0>] [-t] [-h] [--] <linux-elf64-binary> [args...]\n"
 	    "\n"
 	    "Options:\n"
-	    "  -r, --root <dir>     Linux sysroot overlay (default: /compat/linux)\n"
+	    "  -r, --root <dir>     Linux sysroot overlay (default: /linux)\n"
 	    "  -C, --chroot <dir>   Run inside a virtual chroot directory\n"
 	    "  -F, --fake-root      Emulate uid/gid 0 and root-only metadata ops\n"
 	    "  -B, --binmisc <path> Load ELF from <path>, keeping trailing argv[0..] verbatim (for binmiscctl #a)\n"
@@ -559,7 +559,7 @@ main(int argc, char **argv, char **envp)
 	if (lroot == NULL)
 		lroot = getenv("DFLY_LINUX_ROOT");
 	if (lroot == NULL)
-		lroot = "/compat/linux";
+		lroot = "/linux";
 
 	const char *argv0_override = NULL;
 	const char *exec_path_override = NULL;
@@ -651,6 +651,9 @@ main(int argc, char **argv, char **envp)
 	while (rlen > 1 && g_linux_root[rlen - 1] == '/')
 		g_linux_root[--rlen] = '\0';
 
+	if (realpath(argv[0], g_loader_path) == NULL)
+		snprintf(g_loader_path, sizeof(g_loader_path), "%s", argv[0]);
+
 	if (g_chroot_mode && rlen > 1) {
 		char cwd[PATH_MAX];
 		if (getcwd(cwd, sizeof(cwd)) == NULL ||
@@ -659,9 +662,6 @@ main(int argc, char **argv, char **envp)
 			(void)chdir(g_linux_root);
 		}
 	}
-
-	if (realpath(argv[0], g_loader_path) == NULL)
-		snprintf(g_loader_path, sizeof(g_loader_path), "%s", argv[0]);
 
 	const char *elf_path = (exec_path_override != NULL) ?
 	    exec_path_override : argv[argi];

@@ -85,6 +85,28 @@ linux_sockaddr_to_dfly(const void *src_p, uint32_t srclen,
 	if (daf == DFLY_AF_UNIX) {
 		if (srclen > 2 && src[2] == 0)
 			return -L_EINVAL;
+		if (g_chroot_mode && srclen > 2 && src[2] == '/') {
+			char upath[128];
+			size_t plen = srclen - 2;
+			if (plen >= sizeof(upath))
+				plen = sizeof(upath) - 1;
+			k_memcpy(upath, src + 2, plen);
+			upath[plen] = 0;
+			char rbuf[512];
+			const char *rp = upath;
+			int rerr = resolve_guest_path(L_AT_FDCWD, upath, rbuf,
+			    sizeof(rbuf), RGP_WRITE | RGP_NOFOLLOW, &rp, NULL);
+			if (rerr < 0)
+				return rerr;
+			size_t rplen = k_strlen(rp);
+			if (rplen >= 104)
+				return -L_EINVAL;
+			k_memcpy(dst + 2, rp, rplen + 1);
+			dst[0] = (uint8_t)(2 + rplen + 1);
+			dst[1] = DFLY_AF_UNIX;
+			*dstlen = (uint32_t)(2 + rplen + 1);
+			return 0;
+		}
 		uint32_t dlen = srclen;
 		if (dlen > 106)
 			dlen = 106;
@@ -130,6 +152,30 @@ dfly_sockaddr_to_linux(const uint8_t *src, uint32_t srclen,
 	if (slen == 0 && src[0] != 0)
 		slen = (uint32_t)src[0];
 	uint16_t lfam = (slen >= 2) ? dfly_af_to_linux(src[1]) : 0;
+	if (g_chroot_mode && slen > 2 && src[1] == DFLY_AF_UNIX && src[2] == '/') {
+		char hpath[128], spath[128];
+		size_t plen = slen - 2;
+		if (plen >= sizeof(hpath))
+			plen = sizeof(hpath) - 1;
+		k_memcpy(hpath, src + 2, plen);
+		hpath[plen] = 0;
+		if (strip_chroot_prefix(hpath, spath, sizeof(spath))) {
+			size_t spl = k_strlen(spath) + 1;
+			uint32_t out_total = (uint32_t)(2 + spl);
+			uint32_t cplen = (out_total < dst_maxlen) ?
+			    out_total : dst_maxlen;
+			uint8_t *dst = (uint8_t *)dst_p;
+			if (cplen >= 2) {
+				k_memcpy(dst, &lfam, 2);
+				if (cplen > 2)
+					k_memcpy(dst + 2, spath, cplen - 2);
+			} else if (cplen == 1) {
+				dst[0] = (uint8_t)(lfam & 0xff);
+			}
+			*out_len = out_total;
+			return;
+		}
+	}
 	uint32_t cplen = (slen < dst_maxlen) ? slen : dst_maxlen;
 	uint8_t *dst = (uint8_t *)dst_p;
 	if (cplen >= 2) {
