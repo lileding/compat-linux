@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
-echo "=== [probe] checking host /dev/sud & /compat/linux ==="
+echo "=== [probe] checking host /dev/sud & /linux ==="
 ls -la /dev/sud
-df -h /compat/linux
+df -h /linux
 echo "=== [probe] running Antigravity SSH probe via SSH_ORIGINAL_COMMAND='sh -s' ==="
 SSH_ORIGINAL_COMMAND="sh -s" "${COMPAT_LINUX_SSH:-/usr/local/bin/compat-linux-ssh}" << 'PROBE_SH'
 set -eu

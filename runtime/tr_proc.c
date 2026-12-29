@@ -277,7 +277,7 @@ append_loader_argv(const char **dst, int max, const char *argv0)
 		dst[idx++] = "-C";
 		dst[idx++] = g_linux_root;
 	} else if (g_linux_root[0] != 0 &&
-	    !k_streq(g_linux_root, "/compat/linux") && idx + 2 < max) {
+	    !k_streq(g_linux_root, "/linux") && idx + 2 < max) {
 		dst[idx++] = "-r";
 		dst[idx++] = g_linux_root;
 	}

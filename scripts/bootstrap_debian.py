@@ -310,7 +310,7 @@ def main():
             with_toolchain = True
         else:
             pos_args.append(a)
-    target = pos_args[0] if pos_args else "/compat/linux"
+    target = pos_args[0] if pos_args else "/linux"
     seeds = SEED_PACKAGES + (TOOLCHAIN_PACKAGES if with_toolchain else [])
     os.makedirs(CACHE_DIR, exist_ok=True)
     pkg_idx_xz = os.path.join(CACHE_DIR, f"{SUITE}-main-amd64-Packages.xz")
