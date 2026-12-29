@@ -1396,6 +1396,79 @@ handle_pselect6(uint64_t nfds, uint64_t rfds, uint64_t wfds, uint64_t efds,
 	    nfds, rfds, wfds, efds, ts_ptr, dmask_ptr));
 }
 
+int64_t
+handle_kcmp(uint64_t pid1, uint64_t pid2, uint64_t type,
+    uint64_t idx1, uint64_t idx2)
+{
+	if (type > 7)
+		return -L_EINVAL;
+	if (type != 0) /* KCMP_FILE */
+		return -L_ENOSYS;
+
+	int32_t p1 = (int32_t)pid1;
+	int32_t p2 = (int32_t)pid2;
+	int32_t fd1 = (int32_t)idx1;
+	int32_t fd2 = (int32_t)idx2;
+	if (fd1 < 0 || fd2 < 0)
+		return -L_EBADF;
+
+	int32_t self_pid = (int32_t)dfly_syscall0(DFLY_SYS_getpid);
+	if (p1 == p2 && fd1 == fd2 && p1 == self_pid) {
+		if (dfly_syscall3(DFLY_SYS_fcntl, (uint64_t)fd1,
+		    DFLY_F_GETFD, 0) < 0)
+			return -L_EBADF;
+		return 0;
+	}
+
+	int mib[2] = { DFLY_CTL_KERN_ID, DFLY_KERN_FILE };
+	size_t len = 0;
+	int64_t sr = dfly_syscall6(DFLY_SYS___sysctl,
+	    (uint64_t)(uintptr_t)mib, 2, 0,
+	    (uint64_t)(uintptr_t)&len, 0, 0);
+	if (sr < 0)
+		return bsd_neg_to_linux(sr);
+
+	size_t alloc = (len + 16384ULL + 4095ULL) & ~4095ULL;
+	int64_t buf = dfly_syscall7(DFLY_SYS_mmap, 0, alloc, 0x3 /* RW */,
+	    DFLY_MAP_PRIVATE | DFLY_MAP_ANON, (uint64_t)-1, 0, 0);
+	if (buf < 0)
+		return bsd_neg_to_linux(buf);
+
+	size_t rlen = alloc;
+	sr = dfly_syscall6(DFLY_SYS___sysctl,
+	    (uint64_t)(uintptr_t)mib, 2, (uint64_t)buf,
+	    (uint64_t)(uintptr_t)&rlen, 0, 0);
+	if (sr < 0) {
+		dfly_syscall2(DFLY_SYS_munmap, (uint64_t)buf, alloc);
+		return bsd_neg_to_linux(sr);
+	}
+
+	uint64_t f1 = 0, f2 = 0;
+	int found1 = 0, found2 = 0;
+	const struct dfly_kinfo_file *kf =
+	    (const struct dfly_kinfo_file *)(uintptr_t)buf;
+	size_t n = rlen / sizeof(*kf);
+	for (size_t i = 0; i < n; i++) {
+		if (!found1 && kf[i].f_pid == p1 && kf[i].f_fd == fd1) {
+			f1 = kf[i].f_file;
+			found1 = 1;
+		}
+		if (!found2 && kf[i].f_pid == p2 && kf[i].f_fd == fd2) {
+			f2 = kf[i].f_file;
+			found2 = 1;
+		}
+		if (found1 && found2)
+			break;
+	}
+	dfly_syscall2(DFLY_SYS_munmap, (uint64_t)buf, alloc);
+
+	if (!found1 || !found2)
+		return -L_EBADF;
+	if (f1 == f2)
+		return 0;
+	return (f1 < f2) ? 1 : 2;
+}
+
 void
 tr_fd_reset_locks_after_fork(void)
 {

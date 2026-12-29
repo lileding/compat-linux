@@ -1908,6 +1908,8 @@ sud_handle_syscall(struct sud_uframe *uf)
 	case 310: /* process_vm_readv */
 	case 311: /* process_vm_writev */
 	case 312: /* kcmp */
+		ret = handle_kcmp(uf->rdi, uf->rsi, uf->rdx, uf->r10, uf->r8);
+		break;
 	case 314: /* sched_setattr */
 	case 315: /* sched_getattr */
 	case 317: /* seccomp */

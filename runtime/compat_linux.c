@@ -20,6 +20,7 @@
 extern void sud_trampoline(void);
 extern void enter_guest(uint64_t entry_rip, uint64_t guest_rsp)
     __attribute__((noreturn));
+extern char __ehdr_start[];
 extern char _end[];
 
 extern uint64_t g_brk_base;
@@ -855,7 +856,7 @@ main(int argc, char **argv, char **envp)
 		    SUD_FLAG_INHERIT_FORK | SUD_FLAG_EXCLUDE_RANGES;
 	}
 	cfg.nranges = 1;
-	cfg.ranges[0].start = 0x40000000ULL;
+	cfg.ranges[0].start = (uint64_t)(uintptr_t)__ehdr_start;
 	cfg.ranges[0].end = page_up((uint64_t)(uintptr_t)_end);
 	if (vdso_base != 0 && vdso_size != 0) {
 		cfg.ranges[1].start = vdso_base;

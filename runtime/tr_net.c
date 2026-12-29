@@ -67,7 +67,7 @@ dfly_msgflags_to_linux(uint32_t df)
 
 static int64_t
 linux_sockaddr_to_dfly(const void *src_p, uint32_t srclen,
-    uint8_t dst[128], uint32_t *dstlen)
+    uint8_t dst[128], uint32_t *dstlen, int for_connect)
 {
 	if (src_p == NULL)
 		return -L_EFAULT;
@@ -84,7 +84,7 @@ linux_sockaddr_to_dfly(const void *src_p, uint32_t srclen,
 	k_bzero(dst, 128);
 	if (daf == DFLY_AF_UNIX) {
 		if (srclen > 2 && src[2] == 0)
-			return -L_EINVAL;
+			return for_connect ? -111 /* ECONNREFUSED */ : -L_EINVAL;
 		if (g_chroot_mode && srclen > 2 && src[2] == '/') {
 			char upath[128];
 			size_t plen = srclen - 2;
@@ -1250,7 +1250,7 @@ handle_bind_connect(uint64_t dfly_sys, uint64_t fd, uint64_t addr_ptr,
 	uint8_t dbuf[128];
 	uint32_t dlen = 0;
 	int64_t err = linux_sockaddr_to_dfly((const void *)(uintptr_t)addr_ptr,
-	    (uint32_t)addrlen, dbuf, &dlen);
+	    (uint32_t)addrlen, dbuf, &dlen, dfly_sys != DFLY_SYS_bind);
 	if (err < 0)
 		return err;
 	return bsd_neg_to_linux(dfly_syscall3(dfly_sys, fd,
@@ -1361,7 +1361,7 @@ handle_sendto(uint64_t fd, uint64_t buf, uint64_t len, uint64_t lflags,
 	uint8_t dbuf[128];
 	uint32_t dlen = 0;
 	int64_t err = linux_sockaddr_to_dfly((const void *)(uintptr_t)dest_ptr,
-	    (uint32_t)addrlen, dbuf, &dlen);
+	    (uint32_t)addrlen, dbuf, &dlen, 1);
 	if (err < 0)
 		return err;
 	return bsd_neg_to_linux(dfly_syscall6(DFLY_SYS_sendto, fd, buf, len,
@@ -1501,7 +1501,7 @@ handle_sendmsg(uint64_t fd, uint64_t msg_ptr, uint64_t lflags)
 	if (lm.msg_name != NULL && lm.msg_namelen > 0) {
 		uint32_t dlen = 0;
 		int64_t err = linux_sockaddr_to_dfly(lm.msg_name,
-		    lm.msg_namelen, namebuf, &dlen);
+		    lm.msg_namelen, namebuf, &dlen, 1);
 		if (err < 0)
 			return err;
 		dm.msg_name = namebuf;

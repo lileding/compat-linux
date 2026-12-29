@@ -175,6 +175,19 @@ static int __attribute__((used)) c_main(int argc, char **argv)
 	if (sc6(SYS_munmap, addr, 4096, 0, 0, 0, 0) != 0)
 		fail("munmap failed", 4);
 
+	/* 1b. Old compat-linux base (0x40000000) must be free for guest use */
+	uint64_t old_base = 0x40000000ULL;
+	int64_t mb = sc6(SYS_mmap, old_base, 4096, PROT_READ | PROT_WRITE,
+	    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, (uint64_t)-1, 0);
+	if (mb != (int64_t)old_base)
+		fail("MAP_FIXED_NOREPLACE at 0x40000000 failed", 27);
+	volatile uint64_t *pb = (volatile uint64_t *)(uintptr_t)old_base;
+	*pb = 0xFEEDFACECAFEBABEULL;
+	if (*pb != 0xFEEDFACECAFEBABEULL)
+		fail("readback at 0x40000000 failed", 28);
+	if (sc6(SYS_munmap, old_base, 4096, 0, 0, 0, 0) != 0)
+		fail("munmap 0x40000000 failed", 29);
+
 	/* 2. ARCH_SET_GS / ARCH_GET_GS */
 	g_main_teb[6] = 0xA1B2C3D4E5F60718ULL;
 	if (sc6(SYS_arch_prctl, ARCH_SET_GS,

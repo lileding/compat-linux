@@ -304,6 +304,23 @@ _Static_assert(sizeof(struct dfly_msqid_ds) == 160, "dfly_msqid_ds size");
 
 #define DFLY_SUD_IOC_SET_STACK	0x80085306ULL
 
+#define DFLY_CTL_KERN_ID	1
+#define DFLY_KERN_FILE		15
+
+struct dfly_kinfo_file {
+	uint64_t	f_size;		/* offset 0 */
+	int32_t		f_pid;		/* offset 8 */
+	uint32_t	f_uid;		/* offset 12 */
+	int32_t		f_fd;		/* offset 16 */
+	int32_t		pad0;		/* offset 20 */
+	uint64_t	f_file;		/* offset 24 */
+	uint8_t		rest[40];	/* offset 32..71 */
+};
+_Static_assert(sizeof(struct dfly_kinfo_file) == 72, "dfly_kinfo_file size");
+_Static_assert(__builtin_offsetof(struct dfly_kinfo_file, f_pid) == 8, "f_pid off");
+_Static_assert(__builtin_offsetof(struct dfly_kinfo_file, f_fd) == 16, "f_fd off");
+_Static_assert(__builtin_offsetof(struct dfly_kinfo_file, f_file) == 24, "f_file off");
+
 #define HOST_SLAB_SIZE		131072ULL /* 128 KB, power of 2 for MAP_SIZEALIGN */
 #define HOST_SLAB_MASK		(~(HOST_SLAB_SIZE - 1ULL))
 #define HOST_SIGALT_OFF		4096ULL

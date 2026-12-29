@@ -17,7 +17,7 @@ SUD_DEP=
 
 CC?=		cc
 CFLAGS=		-O2 -Wall -Wextra -Werror $(SUD_INC)
-FREESTAND_CFLAGS= -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -mno-sse -mno-sse2 -mno-red-zone \
+FREESTAND_CFLAGS= -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -mno-sse -mno-sse2 -mno-red-zone -fPIE \
 		$(SUD_INC)
 
 TR_HDRS=	$(ROOT)/runtime/dfly_syscall.h $(ROOT)/runtime/linux_abi.h $(ROOT)/runtime/translator.h $(SUD_DEP)
@@ -26,7 +26,7 @@ TR_OBJS=	$(TR_SRCS:%=$(ROOT)/build/%.o)
 
 all: runtime tests
 
-runtime: $(ROOT)/build/compat-linux
+runtime: $(ROOT)/build/compat-linux $(ROOT)/build/compat-linux-wayland-proxy
 
 .for _m in $(TR_SRCS)
 $(ROOT)/build/$(_m).o: $(ROOT)/runtime/$(_m).c $(TR_HDRS)
@@ -53,16 +53,21 @@ $(ROOT)/build/vdso_blob.o: $(ROOT)/runtime/vdso_blob.S $(ROOT)/build/vdso.so
 
 $(ROOT)/build/compat-linux: $(ROOT)/runtime/compat_linux.c $(TR_OBJS) $(ROOT)/build/trampoline.o $(ROOT)/build/vdso_blob.o $(TR_HDRS)
 	mkdir -p $(ROOT)/build
-	$(CC) $(CFLAGS) -static -Wl,-Ttext-segment=0x40000000 \
+	$(CC) $(CFLAGS) -fPIE -pie -Wl,-Ttext-segment=0x700000000000 \
 		$(ROOT)/runtime/compat_linux.c \
 		$(TR_OBJS) \
 		$(ROOT)/build/trampoline.o \
 		$(ROOT)/build/vdso_blob.o \
 		-o $@
 
+$(ROOT)/build/compat-linux-wayland-proxy: $(ROOT)/tools/compat-linux-wayland-proxy.c
+	mkdir -p $(ROOT)/build
+	$(CC) $(CFLAGS) $(ROOT)/tools/compat-linux-wayland-proxy.c -o $@
+
 install: runtime
 	install -d $(DESTDIR)$(PREFIX)/bin
 	install -m 755 $(ROOT)/build/compat-linux $(DESTDIR)$(PREFIX)/bin/compat-linux
+	install -m 755 $(ROOT)/build/compat-linux-wayland-proxy $(DESTDIR)$(PREFIX)/bin/compat-linux-wayland-proxy
 
 tests: $(ROOT)/build/test_sud $(ROOT)/build/linux_hello $(ROOT)/build/linux_fs_test $(ROOT)/build/linux_net_test $(ROOT)/build/linux_proc_test $(ROOT)/build/linux_sig_test $(ROOT)/build/linux_gs_test
 
@@ -115,4 +120,4 @@ vkernel-agy-glibc-test: runtime tests
 	python3 $(ROOT)/tests/run_vkernel_test.py --agy-glibc
 
 clean:
-	rm -rf $(ROOT)/build/*.o $(ROOT)/build/vdso.so $(ROOT)/build/compat-linux $(ROOT)/build/test_sud $(ROOT)/build/linux_hello $(ROOT)/build/linux_fs_test $(ROOT)/build/linux_net_test $(ROOT)/build/linux_proc_test $(ROOT)/build/linux_sig_test $(ROOT)/build/linux_gs_test $(ROOT)/build/xchg* $(ROOT)/build/vkernel.pid
+	rm -rf $(ROOT)/build/*.o $(ROOT)/build/vdso.so $(ROOT)/build/compat-linux $(ROOT)/build/compat-linux-wayland-proxy $(ROOT)/build/test_sud $(ROOT)/build/linux_hello $(ROOT)/build/linux_fs_test $(ROOT)/build/linux_net_test $(ROOT)/build/linux_proc_test $(ROOT)/build/linux_sig_test $(ROOT)/build/linux_gs_test $(ROOT)/build/xchg* $(ROOT)/build/vkernel.pid

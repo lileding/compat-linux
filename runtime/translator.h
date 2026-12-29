@@ -156,6 +156,8 @@ int64_t handle_memfd_create(uint64_t name_ptr, uint64_t flags);
 
 /* tr_fd.c */
 void tr_fd_reset_locks_after_fork(void);
+int64_t handle_kcmp(uint64_t pid1, uint64_t pid2, uint64_t type,
+    uint64_t idx1, uint64_t idx2);
 int64_t handle_signalfd4(uint64_t fd_arg, uint64_t mask_ptr,
     uint64_t sizemask, uint64_t flags);
 int64_t handle_timerfd_create(uint64_t clockid, uint64_t flags);

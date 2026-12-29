@@ -203,7 +203,7 @@ if want_stage e6 || want_stage e7; then
 	ensure_eco_pkgs2
 fi
 
-if want_stage e9; then
+if want_stage e9 || want_stage e10; then
 	ensure_eco_pkgs
 	ensure_eco_pkgs3
 fi
@@ -1413,6 +1413,154 @@ fi
 echo "E9_STAGE_OK"
 '
 	echo "Stage E9 PASS"
+fi
+
+if want_stage e10; then
+	echo "=== Stage E10: High-Address PIE, kcmp(KCMP_FILE), X11, Wayland GPU Proxy, & Audio ==="
+	# 1. High-address (0x40000000 free) + kcmp(KCMP_FILE) + zero os_same_file_description warning
+	run_stage_cmd "Stage E10 (high-addr + kcmp)" "$TMPDIR/e10_kcmp.err" \
+		env -i PATH="$CLEAN_ENV_PATH" HOME=/tmp \
+		"$CL" -C "$TRIXIE_ROOT" /bin/sh -c 'set -eu
+WORK="/tmp/e10test.$$"
+mkdir -p "$WORK"
+trap "rm -rf $WORK" EXIT INT TERM
+cat > "$WORK/e10.c" <<'\''CEOF'\''
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#ifndef SYS_kcmp
+#define SYS_kcmp 312
+#endif
+
+int main(void) {
+    /* 1. Old compat-linux base 0x40000000 must be free for guest */
+    void *p = mmap((void *)0x40000000UL, 4096, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANON | MAP_FIXED_NOREPLACE, -1, 0);
+    if (p != (void *)0x40000000UL) { perror("mmap 0x40000000"); return 1; }
+    *(volatile uint64_t *)p = 0xFEEDFACECAFEBABEULL;
+    if (*(volatile uint64_t *)p != 0xFEEDFACECAFEBABEULL) return 2;
+    munmap(p, 4096);
+    printf("HIGH_ADDR_0x40000000_FREE_OK\n");
+
+    /* 2. kcmp(KCMP_FILE) */
+    pid_t me = getpid();
+    int f1 = open("/etc/hosts", O_RDONLY);
+    int f2 = dup(f1);
+    int f3 = open("/etc/hosts", O_RDONLY);
+    if (f1 < 0 || f2 < 0 || f3 < 0) return 3;
+    if (syscall(SYS_kcmp, me, me, 0, f1, f1) != 0) return 4;
+    if (syscall(SYS_kcmp, me, me, 0, f1, f2) != 0) return 5;
+    long d1 = syscall(SYS_kcmp, me, me, 0, f1, f3);
+    long d2 = syscall(SYS_kcmp, me, me, 0, f3, f1);
+    if (!((d1 == 1 && d2 == 2) || (d1 == 2 && d2 == 1))) {
+        fprintf(stderr, "kcmp diff unexpected: %ld %ld\n", d1, d2);
+        return 6;
+    }
+    errno = 0;
+    if (syscall(SYS_kcmp, me, me, 0, f1, 9999) != -1 || errno != EBADF) return 7;
+    close(f1); close(f2); close(f3);
+    printf("KCMP_FILE_OK\n");
+    return 0;
+}
+CEOF
+gcc -O2 -Wall -Wextra -Werror "$WORK/e10.c" -o "$WORK/e10"
+"$WORK/e10"
+if [ -r /dev/dri/renderD128 ] && [ -w /dev/dri/renderD128 ]; then
+	vkerr=$(vulkaninfo --summary 2>&1)
+	if echo "$vkerr" | grep -q "os_same_file_description"; then
+		echo "FAIL: unexpected os_same_file_description warning" >&2
+		exit 1
+	fi
+	echo "$vkerr" | grep -q "DRIVER_ID_MESA_RADV"
+	echo "NO_OS_SAME_FD_WARN_OK"
+fi
+'
+
+	# 2. X11 abstract-socket fallback via ephemeral Xvfb :98
+	if [ -x /usr/local/bin/Xvfb ]; then
+		/usr/local/bin/Xvfb :98 -screen 0 320x240x24 >/dev/null 2>&1 &
+		XPID=$!
+		i=0
+		while [ "$i" -lt 20 ]; do
+			[ -S /tmp/.X11-unix/X98 ] && break
+			sleep 0.1
+			i=$((i + 1))
+		done
+		xout=$(env -i PATH="$CLEAN_ENV_PATH" HOME=/tmp DISPLAY=:98 \
+			"$CL" -r "$TRIXIE_ROOT" "$TRIXIE_ROOT/usr/bin/glxinfo.x86_64-linux-gnu" -B 2>"$TMPDIR/e10_x11.err") || {
+			kill "$XPID" 2>/dev/null || true
+			wait "$XPID" 2>/dev/null || true
+			echo "FAIL: Stage E10 Xvfb glxinfo failed" >&2
+			cat "$TMPDIR/e10_x11.err" >&2
+			exit 1
+		}
+		kill "$XPID" 2>/dev/null || true
+		wait "$XPID" 2>/dev/null || true
+		check_no_unimpl "Stage E10 (X11 Xvfb)" "$TMPDIR/e10_x11.err"
+		echo "$xout" | grep -q "OpenGL renderer string:"
+		echo "X11_XVFB_OK"
+	else
+		echo "Xvfb not found; skipping X11 Xvfb check"
+	fi
+
+	# 3. Live Wayland hardware GPU via compat-linux-wayland-proxy
+	HUID=$(id -u)
+	WL_PROXY="$REPO_DIR/build/compat-linux-wayland-proxy"
+	HOST_WL="/tmp/runtime-${HUID}/wayland-0"
+	if [ -x "$WL_PROXY" ] && [ -S "$HOST_WL" ] && [ -r /dev/dri/renderD128 ] && [ -w /dev/dri/renderD128 ]; then
+		WL_OUT="$TMPDIR/wayland-linux-e10"
+		WL_NAME=$(basename "$WL_OUT")
+		"$WL_PROXY" -i "$HOST_WL" -o "$WL_OUT" &
+		WPID=$!
+		i=0
+		while [ "$i" -lt 20 ]; do
+			[ -S "$WL_OUT" ] && break
+			sleep 0.05
+			i=$((i + 1))
+		done
+		wlout=$(env -i PATH="$CLEAN_ENV_PATH" HOME=/tmp XDG_RUNTIME_DIR="$TMPDIR" WAYLAND_DISPLAY="$WL_NAME" \
+			"$CL" -r "$TRIXIE_ROOT" "$TRIXIE_ROOT/usr/bin/eglinfo.x86_64-linux-gnu" -B -p wayland 2>"$TMPDIR/e10_wl.err") || {
+			kill "$WPID" 2>/dev/null || true
+			wait "$WPID" 2>/dev/null || true
+			echo "FAIL: Stage E10 Wayland eglinfo failed" >&2
+			cat "$TMPDIR/e10_wl.err" >&2
+			exit 1
+		}
+		kill "$WPID" 2>/dev/null || true
+		wait "$WPID" 2>/dev/null || true
+		check_no_unimpl "Stage E10 (Wayland GPU proxy)" "$TMPDIR/e10_wl.err"
+		echo "$wlout" | grep -q "AMD Radeon"
+		echo "$wlout" | grep -q "radeonsi"
+		echo "WAYLAND_HW_GPU_PROXY_OK"
+	else
+		echo "Host Wayland socket or GPU not accessible; skipping Wayland proxy check"
+	fi
+
+	# 4. PulseAudio / PipeWire audio sockets
+	PULSE_SOCK="/tmp/runtime-${HUID}/pulse/native"
+	PW_SOCK="/tmp/runtime-${HUID}/pipewire-0"
+	if [ -S "$PULSE_SOCK" ] && [ -S "$PW_SOCK" ]; then
+		env -i PATH="$CLEAN_ENV_PATH" HOME=/tmp \
+			"$CL" -r "$TRIXIE_ROOT" "$TRIXIE_ROOT/usr/bin/python3" -c '
+import socket, sys
+for p in sys.argv[1:]:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(p)
+    s.close()
+print("AUDIO_SOCKETS_OK")
+' "$PULSE_SOCK" "$PW_SOCK" 2>"$TMPDIR/e10_aud.err"
+		check_no_unimpl "Stage E10 (audio sockets)" "$TMPDIR/e10_aud.err"
+	else
+		echo "Host PulseAudio/PipeWire sockets not present; skipping audio check"
+	fi
+
+	echo "Stage E10 PASS"
 fi
 
 echo "ECOSYSTEM_TEST_PASS"
