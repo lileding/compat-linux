@@ -1747,6 +1747,64 @@ handle_recvmmsg(uint64_t fd, uint64_t msgvec_ptr, uint64_t vlen,
 	return (int64_t)recvd;
 }
 
+int
+net_list_ifaces(struct compat_net_iface *out, int max_out)
+{
+	if (out == NULL || max_out <= 0)
+		return 0;
+	uint8_t sbuf[4096];
+	uint8_t *rtbuf = NULL;
+	size_t rtlen = 0, mmap_cap = 0;
+	if (nl_fetch_iflist(sbuf, sizeof(sbuf), &rtbuf, &rtlen, &mmap_cap) != 0)
+		return 0;
+	int count = 0;
+	size_t off = 0;
+	while (off + sizeof(struct dfly_if_msghdr) <= rtlen && count < max_out) {
+		struct dfly_if_msghdr ifm;
+		k_memcpy(&ifm, rtbuf + off, sizeof(ifm));
+		if (ifm.ifm_msglen < sizeof(uint32_t) ||
+		    off + ifm.ifm_msglen > rtlen)
+			break;
+		if (ifm.ifm_type == DFLY_RTM_IFINFO &&
+		    ifm.ifm_msglen >= sizeof(ifm) + 8) {
+			const uint8_t *sdl_p = rtbuf + off + sizeof(ifm);
+			size_t sdl_avail = ifm.ifm_msglen - sizeof(ifm);
+			uint8_t sdl_fam = sdl_p[1];
+			uint8_t sdl_nlen = sdl_p[5];
+			uint8_t sdl_alen = sdl_p[6];
+			if (sdl_fam == DFLY_AF_LINK &&
+			    (size_t)(8 + sdl_nlen + sdl_alen) <= sdl_avail &&
+			    sdl_nlen > 0) {
+				struct compat_net_iface *ifc = &out[count];
+				k_bzero(ifc, sizeof(*ifc));
+				size_t nlen = sdl_nlen;
+				if (nlen >= sizeof(ifc->name))
+					nlen = sizeof(ifc->name) - 1;
+				k_memcpy(ifc->name, sdl_p + 8, nlen);
+				ifc->name[nlen] = 0;
+				ifc->index = (uint32_t)ifm.ifm_index;
+				ifc->flags = dfly_ifflags_to_linux(ifm.ifm_flags);
+				ifc->mtu = (ifm.ifi_mtu > 0 &&
+				    ifm.ifi_mtu <= 0xffffffffULL) ?
+				    (uint32_t)ifm.ifi_mtu : 1500U;
+				ifc->type = (ifm.ifm_flags & DFLY_IFF_LOOPBACK) ?
+				    L_ARPHRD_LOOPBACK : L_ARPHRD_ETHER;
+				uint8_t alen = (sdl_alen > 8) ? 8 : sdl_alen;
+				ifc->addr_len = alen;
+				if (alen > 0)
+					k_memcpy(ifc->addr,
+					    sdl_p + 8 + sdl_nlen, alen);
+				count++;
+			}
+		}
+		off += ifm.ifm_msglen;
+	}
+	if (mmap_cap > 0)
+		dfly_syscall2(DFLY_SYS_munmap,
+		    (uint64_t)(uintptr_t)rtbuf, mmap_cap);
+	return count;
+}
+
 void
 nl_reset_lock_after_fork(void)
 {

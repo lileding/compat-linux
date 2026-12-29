@@ -135,7 +135,16 @@ int64_t handle_pwritev2(uint64_t fd, uint64_t iov_ptr, int64_t iovcnt,
 
 /* tr_procfs.c */
 int64_t create_mem_tmpfile(const char *tag, uint64_t lflags);
+int is_virtual_sys_path(const char *path);
 int try_open_proc_virtual(const char *path, uint64_t lflags, int64_t *out_fd);
+int try_stat_proc_virtual(const char *path, struct linux_stat *ls);
+int try_readlink_proc_virtual(const char *path, char *buf, uint64_t bufsiz,
+    int64_t *out_ret);
+int tr_procfs_try_getdents(int fd, uint64_t buf_ptr, uint64_t count, int is64,
+    int64_t *out_ret);
+int tr_procfs_try_lseek(int fd, int64_t off, int whence, int64_t *out_ret);
+void tr_procfs_on_close(int fd);
+void tr_procfs_reset_after_fork(void);
 int64_t handle_memfd_create(uint64_t name_ptr, uint64_t flags);
 
 /* tr_fd.c */
@@ -203,6 +212,16 @@ int64_t handle_timer_getoverrun(int32_t tid);
 int64_t handle_timer_delete(int32_t tid);
 
 /* tr_net.c */
+struct compat_net_iface {
+	char		name[32];
+	uint32_t	index;
+	uint32_t	flags;	/* Linux IFF_* */
+	uint32_t	mtu;
+	uint16_t	type;	/* L_ARPHRD_LOOPBACK (772) / L_ARPHRD_ETHER (1) */
+	uint8_t		addr_len;
+	uint8_t		addr[8];
+};
+int net_list_ifaces(struct compat_net_iface *out, int max_out);
 void nl_reset_lock_after_fork(void);
 void nl_close_fd(int fd);
 int nl_try_read_fd(int fd, uint64_t buf, uint64_t count, int64_t *out_ret);

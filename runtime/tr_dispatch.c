@@ -67,6 +67,12 @@ sud_handle_syscall(struct sud_uframe *uf)
 		break;
 	case L_SYS_stat: {
 		const char *sp = (const char *)(uintptr_t)uf->rdi;
+		if (uf->rsi != 0) {
+			int vs = try_stat_proc_virtual(sp,
+			    (struct linux_stat *)(uintptr_t)uf->rsi);
+			if (vs < 0) { ret = vs; break; }
+			if (vs > 0) { ret = 0; break; }
+		}
 		char rbuf[512];
 		int rerr = resolve_guest_path(L_AT_FDCWD, sp, rbuf,
 		    sizeof(rbuf), RGP_READ, &sp, NULL);
@@ -84,6 +90,12 @@ sud_handle_syscall(struct sud_uframe *uf)
 		break;
 	case L_SYS_lstat: {
 		const char *sp = (const char *)(uintptr_t)uf->rdi;
+		if (uf->rsi != 0) {
+			int vs = try_stat_proc_virtual(sp,
+			    (struct linux_stat *)(uintptr_t)uf->rsi);
+			if (vs < 0) { ret = vs; break; }
+			if (vs > 0) { ret = 0; break; }
+		}
 		char rbuf[512];
 		int rerr = resolve_guest_path(L_AT_FDCWD, sp, rbuf,
 		    sizeof(rbuf), RGP_READ | RGP_NOFOLLOW, &sp, NULL);
@@ -99,6 +111,12 @@ sud_handle_syscall(struct sud_uframe *uf)
 		ret = handle_poll(uf->rdi, uf->rsi, uf->rdx);
 		break;
 	case L_SYS_lseek: {
+		int64_t vret = 0;
+		if (tr_procfs_try_lseek((int)uf->rdi, (int64_t)uf->rsi,
+		    (int)uf->rdx, &vret)) {
+			ret = vret;
+			break;
+		}
 		int64_t r = dfly_syscall4(DFLY_SYS_lseek,
 		    uf->rdi, 0, uf->rsi, uf->rdx);
 		if (r < 0 && (uf->rdx == 3 /* SEEK_DATA */ ||
@@ -163,6 +181,14 @@ sud_handle_syscall(struct sud_uframe *uf)
 		break;
 	case L_SYS_access: {
 		const char *ap = (const char *)(uintptr_t)uf->rdi;
+		struct linux_stat vls;
+		int vs = try_stat_proc_virtual(ap, &vls);
+		if (vs < 0) { ret = vs; break; }
+		if (vs > 0) {
+			ret = ((uf->rsi & 2 /* W_OK */) &&
+			    (vls.st_mode & 0222U) == 0) ? -L_EACCES : 0;
+			break;
+		}
 		char rbuf[512];
 		int rerr = resolve_guest_path(L_AT_FDCWD, ap, rbuf,
 		    sizeof(rbuf), RGP_READ, &ap, NULL);
@@ -1409,6 +1435,14 @@ sud_handle_syscall(struct sud_uframe *uf)
 		if (nofollow)
 			dflags |= DFLY_AT_SYMLINK_NOFOLLOW;
 		const char *ap = (const char *)(uintptr_t)uf->rsi;
+		struct linux_stat vls;
+		int vs = try_stat_proc_virtual(ap, &vls);
+		if (vs < 0) { ret = vs; break; }
+		if (vs > 0) {
+			ret = ((uf->rdx & 2 /* W_OK */) &&
+			    (vls.st_mode & 0222U) == 0) ? -L_EACCES : 0;
+			break;
+		}
 		char rbuf[512];
 		uint64_t ddfd = trans_dirfd((int64_t)uf->rdi);
 		int rabs = 0;

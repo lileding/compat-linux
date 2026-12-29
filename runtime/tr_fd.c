@@ -832,6 +832,7 @@ handle_close(uint64_t fd)
 		sfd_unlock();
 	}
 	nl_close_fd((int)fd);
+	tr_procfs_on_close((int)fd);
 	tr_mmap_on_close((int)fd);
 	return bsd_neg_to_linux(dfly_syscall1(DFLY_SYS_close, fd));
 }
@@ -1267,4 +1268,5 @@ tr_fd_reset_locks_after_fork(void)
 	g_ino_lock = 0;
 	g_sfd_lock = 0;
 	nl_reset_lock_after_fork();
+	tr_procfs_reset_after_fork();
 }
