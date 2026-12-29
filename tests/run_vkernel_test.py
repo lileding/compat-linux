@@ -15,9 +15,10 @@ XCHG_IMG = os.path.join(BUILD, "xchg.img")
 AGY_IMG = os.path.join(BUILD, "agy.img")
 AGY_GLIBC_IMG = os.path.join(BUILD, "agy-glibc.img")
 PID_FILE = os.path.join(BUILD, "vkernel.pid")
-VKERNEL = "/var/vkernel/boot/kernel/kernel"
-ROOTIMG = "/var/vkernel/rootimg.01"
+VKERNEL = os.environ.get("VKERNEL", "/var/vkernel/boot/kernel/kernel")
+ROOTIMG = os.environ.get("ROOTIMG", "/var/vkernel/rootimg.01")
 SUD_VK_KO = os.environ.get("SUD_VK_KO", "/var/vkernel/boot/kernel/sud.ko")
+BINMISCCTL = os.environ.get("BINMISCCTL", "/tmp/vkbuild-compat/binmiscctl")
 
 RUN_TESTS_SH = """#!/bin/sh
 set -eu
@@ -83,7 +84,178 @@ echo "VKERNEL_AGY_RUN_DONE"
 """
 
 
-def stage_image(agy_mode, agy_args="--help", agy_img_path=AGY_IMG):
+RUN_BINMISC_SH = """#!/bin/sh
+set -eu
+echo "=== [vk-bm] uname ==="
+uname -a
+ifconfig lo0 inet 127.0.0.1 up
+mount_tmpfs tmpfs /tmp
+echo "=== [vk-bm] kldload sud.ko ==="
+kldload /mnt/sud.ko
+kldstat
+echo "=== [vk-bm] check default kern.elf64.brand_note_mandatory ==="
+bm_def=$(sysctl -n kern.elf64.brand_note_mandatory)
+echo "brand_note_mandatory=$bm_def"
+test "$bm_def" = "0"
+
+echo "=== [vk-bm] Mode 1: brand_note_mandatory=0 (EI_OSABI=3 branded) ==="
+/bin/cp /mnt/linux_hello /tmp/linux_hello_branded
+/bin/chmod 0755 /tmp/linux_hello_branded
+# Patch byte 7 (EI_OSABI) to 3 (ELFOSABI_LINUX)
+/usr/bin/printf '\\003' | /bin/dd of=/tmp/linux_hello_branded bs=1 seek=7 count=1 conv=notrunc 2>/dev/null
+if /tmp/linux_hello_branded >/tmp/bm.out 2>/tmp/bm.err; then
+	echo "FAIL: branded binary unexpectedly executed before binmiscctl add" >&2
+	exit 1
+fi
+echo "before add: failed cleanly as expected"
+
+/mnt/binmiscctl add linux_branded \
+	--interpreter "/mnt/compat-linux -B #a --" \
+	--magic "\\x7f\\x45\\x4c\\x46\\x02\\x01\\x01\\x03\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x3e\\x00" \
+	--mask  "\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\xfe\\xff\\xff\\xff" \
+	--size 20 --set-enabled --pre-open
+/mnt/binmiscctl list
+out=$(/tmp/linux_hello_branded)
+echo "branded out: $out"
+echo "$out" | /usr/bin/grep -q "running under Linux ABI: sysname=Linux"
+
+/mnt/binmiscctl remove linux_branded
+if /tmp/linux_hello_branded >/tmp/bm.out 2>/tmp/bm.err; then
+	echo "FAIL: branded binary still executed after binmiscctl remove" >&2
+	exit 1
+fi
+echo "after remove: failed cleanly as expected"
+
+echo "=== [vk-bm] Mode 2: kern.elf64.brand_note_mandatory=1 (no brandelf) ==="
+sysctl kern.elf64.brand_note_mandatory=1
+test "$(/usr/bin/uname -s)" = "DragonFly"
+/mnt/binmiscctl list
+
+/mnt/binmiscctl add linux_x86_64 \
+	--interpreter "/mnt/compat-linux -B #a --" \
+	--magic "\\x7f\\x45\\x4c\\x46\\x02\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x3e\\x00" \
+	--mask  "\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\xfe\\xff\\xff\\xff" \
+	--size 20 --set-enabled --pre-open
+/mnt/binmiscctl list
+
+echo "=== [vk-bm] direct static Linux ELF tests (no wrapper) ==="
+/mnt/linux_hello
+/mnt/linux_fs_test
+/mnt/linux_net_test
+/mnt/linux_proc_test
+/mnt/linux_sig_test
+
+echo "=== [vk-bm] direct dynamic glibc PIE + sandwich (Linux -> native sh -> Linux) ==="
+sout=$(COMPAT_LINUX_ROOT=/mnt/linuxroot /mnt/linux_dash -c 'echo DYN_DASH_OK host=$(/usr/bin/uname -s) sandwich=$(/bin/sh -c /mnt/linux_hello)')
+echo "$sout"
+echo "$sout" | /usr/bin/grep -q "DYN_DASH_OK host=DragonFly sandwich=\\[linux_hello\\] running under Linux ABI: sysname=Linux"
+
+echo "=== [vk-bm] shebang -> Linux interpreter directly from native sh ==="
+cat > /tmp/test_linux_shebang.sh <<'SHEOF'
+#!/mnt/linux_dash
+echo SHEBANG_LINUX_OK arg=$1
+SHEOF
+/bin/chmod 0755 /tmp/test_linux_shebang.sh
+shout=$(COMPAT_LINUX_ROOT=/mnt/linuxroot /tmp/test_linux_shebang.sh works)
+echo "$shout"
+test "$shout" = "SHEBANG_LINUX_OK arg=works"
+
+echo "=== [vk-bm] custom argv[0] via execve ==="
+aout=$(/mnt/host_exec_helper exec_argv0 /mnt/linux_argv0_check -login-shell hello618)
+echo "$aout"
+test "$aout" = "ARGV0=-login-shell ARG1=hello618 UNAME=6.18.0-compat-linux"
+
+echo "=== [vk-bm] custom argv[0] via fexecve (/dev/fd/N fallback) ==="
+fout=$(/mnt/host_exec_helper fexec /mnt/linux_argv0_check -fexec-shell fdok)
+echo "$fout"
+test "$fout" = "ARGV0=-fexec-shell ARG1=fdok UNAME=6.18.0-compat-linux"
+
+echo "=== [vk-bm] cleanup ==="
+/mnt/binmiscctl remove linux_x86_64
+sysctl kern.elf64.brand_note_mandatory=0
+umount /tmp
+kldunload sud
+echo "VKERNEL_BINMISC_TEST_ALL_PASS"
+"""
+
+def stage_binmisc_helpers():
+    tc_root = os.path.join(BUILD, "toolchain-root")
+    cl = os.path.join(BUILD, "compat-linux")
+    if not os.path.isdir(tc_root):
+        raise FileNotFoundError(f"Missing toolchain-root for dynamic dash: {tc_root}")
+
+    shutil.copy2(BINMISCCTL, os.path.join(STAGING, "binmiscctl"))
+
+    # Minimal Linux rootfs for dynamic dash and linux_argv0_check
+    lr = os.path.join(STAGING, "linuxroot")
+    os.makedirs(os.path.join(lr, "lib64"), exist_ok=True)
+    os.makedirs(os.path.join(lr, "lib", "x86_64-linux-gnu"), exist_ok=True)
+    shutil.copy2(os.path.join(tc_root, "usr", "bin", "dash"), os.path.join(STAGING, "linux_dash"))
+    os.chmod(os.path.join(STAGING, "linux_dash"), 0o755)
+    shutil.copy2(
+        os.path.realpath(os.path.join(tc_root, "lib64", "ld-linux-x86-64.so.2")),
+        os.path.join(lr, "lib64", "ld-linux-x86-64.so.2"),
+    )
+    shutil.copy2(
+        os.path.realpath(os.path.join(tc_root, "lib", "x86_64-linux-gnu", "libc.so.6")),
+        os.path.join(lr, "lib", "x86_64-linux-gnu", "libc.so.6"),
+    )
+
+    # Compile static Linux helper checking argv[0], argv[1], and uname
+    argv0_c = os.path.join(STAGING, "linux_argv0_check.c")
+    with open(argv0_c, "w") as f:
+        f.write(
+            '#include <stdio.h>\n'
+            '#include <sys/utsname.h>\n'
+            'int main(int argc, char **argv) {\n'
+            '  struct utsname u;\n'
+            '  if (uname(&u) != 0) return 1;\n'
+            '  printf("ARGV0=%s ARG1=%s UNAME=%s\\n", argc > 0 ? argv[0] : "", argc > 1 ? argv[1] : "", u.release);\n'
+            '  return 0;\n'
+            '}\n'
+        )
+    subprocess.run(
+        [cl, "-r", tc_root, os.path.join(tc_root, "usr", "bin", "gcc"),
+         "-O2", "-static", argv0_c, "-o", os.path.join(STAGING, "linux_argv0_check")],
+        check=True,
+    )
+    os.remove(argv0_c)
+
+    # Compile static native DragonFly helper for execve(custom argv0) & fexecve
+    helper_c = os.path.join(STAGING, "host_exec_helper.c")
+    with open(helper_c, "w") as f:
+        f.write(
+            '#include <fcntl.h>\n'
+            '#include <stdio.h>\n'
+            '#include <string.h>\n'
+            '#include <unistd.h>\n'
+            'extern char **environ;\n'
+            'int main(int argc, char **argv) {\n'
+            '  if (argc != 5) { fprintf(stderr, "usage\\n"); return 2; }\n'
+            '  char *nargv[3] = { argv[3], argv[4], NULL };\n'
+            '  if (strcmp(argv[1], "exec_argv0") == 0) {\n'
+            '    execve(argv[2], nargv, environ);\n'
+            '    perror("execve");\n'
+            '    return 127;\n'
+            '  } else if (strcmp(argv[1], "fexec") == 0) {\n'
+            '    int fd = open(argv[2], O_RDONLY);\n'
+            '    if (fd < 0) { perror("open"); return 126; }\n'
+            '    fexecve(fd, nargv, environ);\n'
+            '    perror("fexecve");\n'
+            '    return 127;\n'
+            '  }\n'
+            '  return 2;\n'
+            '}\n'
+        )
+    subprocess.run(
+        ["cc", "-O2", "-Wall", "-Wextra", "-static", helper_c,
+         "-o", os.path.join(STAGING, "host_exec_helper")],
+        check=True,
+    )
+    os.remove(helper_c)
+
+
+def stage_image(agy_mode, agy_args="--help", agy_img_path=AGY_IMG, binmisc_mode=False):
     if os.path.exists(STAGING):
         shutil.rmtree(STAGING)
     os.makedirs(STAGING, exist_ok=True)
@@ -102,15 +274,23 @@ def stage_image(agy_mode, agy_args="--help", agy_img_path=AGY_IMG):
             raise FileNotFoundError(f"Missing staged artifact: {src}")
         shutil.copy2(src, os.path.join(STAGING, name))
 
-    linux_dash = os.path.join(BUILD, "linux_dash")
-    if os.path.exists(linux_dash):
-        shutil.copy2(linux_dash, os.path.join(STAGING, "linux_dash"))
-    linuxroot = os.path.join(BUILD, "linuxroot")
-    if os.path.isdir(linuxroot):
-        shutil.copytree(linuxroot, os.path.join(STAGING, "linuxroot"), symlinks=True)
+    if binmisc_mode:
+        stage_binmisc_helpers()
+    else:
+        linux_dash = os.path.join(BUILD, "linux_dash")
+        if os.path.exists(linux_dash):
+            shutil.copy2(linux_dash, os.path.join(STAGING, "linux_dash"))
+        linuxroot = os.path.join(BUILD, "linuxroot")
+        if os.path.isdir(linuxroot):
+            shutil.copytree(linuxroot, os.path.join(STAGING, "linuxroot"), symlinks=True)
 
     run_sh = os.path.join(STAGING, "run_tests.sh")
-    script = RUN_AGY_SH.replace("{AGY_ARGS}", agy_args) if agy_mode else RUN_TESTS_SH
+    if binmisc_mode:
+        script = RUN_BINMISC_SH
+    elif agy_mode:
+        script = RUN_AGY_SH.replace("{AGY_ARGS}", agy_args)
+    else:
+        script = RUN_TESTS_SH
     with open(run_sh, "w") as f:
         f.write(script)
     os.chmod(run_sh, 0o755)
@@ -119,7 +299,7 @@ def stage_image(agy_mode, agy_args="--help", agy_img_path=AGY_IMG):
         os.remove(XCHG_IMG)
 
     subprocess.run(
-        ["makefs", "-t", "ffs", "-s", "48m", XCHG_IMG, STAGING],
+        ["makefs", "-t", "ffs", "-s", "64m" if binmisc_mode else "48m", XCHG_IMG, STAGING],
         check=True,
     )
 
@@ -150,12 +330,13 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--agy", action="store_true")
     parser.add_argument("--agy-glibc", action="store_true")
+    parser.add_argument("--binmisc", action="store_true")
     parser.add_argument("--agy-args", default="--help")
     args = parser.parse_args()
 
     agy_any = args.agy or args.agy_glibc
     agy_img_path = AGY_GLIBC_IMG if args.agy_glibc else AGY_IMG
-    stage_image(agy_any, args.agy_args, agy_img_path)
+    stage_image(agy_any, args.agy_args, agy_img_path, binmisc_mode=args.binmisc)
     if os.path.exists(PID_FILE):
         try:
             os.remove(PID_FILE)
@@ -283,6 +464,12 @@ def main():
             print("\n[run_vkernel_test] AGY TRACE CAPTURED")
             return 0
         print("\n[run_vkernel_test] FAILED: VKERNEL_AGY_RUN_DONE not reached", file=sys.stderr)
+        return 1
+    if args.binmisc:
+        if "VKERNEL_BINMISC_TEST_ALL_PASS" in combined and "VKERNEL_TEST_RC=0" in combined:
+            print("\n[run_vkernel_test] BINMISC SUCCESS")
+            return 0
+        print("\n[run_vkernel_test] FAILED: VKERNEL_BINMISC_TEST_ALL_PASS not found", file=sys.stderr)
         return 1
     if "VKERNEL_SUD_TEST_ALL_PASS" in combined and "VKERNEL_TEST_RC=0" in combined:
         print("\n[run_vkernel_test] SUCCESS")
