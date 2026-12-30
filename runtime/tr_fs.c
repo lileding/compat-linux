@@ -111,7 +111,8 @@ is_linux_state_path(const char *p)
 	       path_in_tree(p, "/var/cache/apt") ||
 	       path_in_tree(p, "/var/log/apt") ||
 	       k_streq(p, "/var/log/dpkg.log") ||
-	       k_streq(p, "/var/log/alternatives.log");
+	       k_streq(p, "/var/log/alternatives.log") ||
+	       path_in_tree(p, "/dev/shm");
 }
 
 static int
@@ -171,6 +172,24 @@ resolve_linux_path(const char *path, char *buf, size_t bufsz, int nofollow)
 		return path;
 	k_memcpy(buf, g_linux_root, rlen);
 	k_memcpy(buf + rlen, path, plen + 1);
+	if (!nofollow) {
+		char linkbuf[512];
+		for (int hops = 0; hops < 8; hops++) {
+			int64_t lr = dfly_syscall3(DFLY_SYS_readlink,
+			    (uint64_t)(uintptr_t)buf,
+			    (uint64_t)(uintptr_t)linkbuf, sizeof(linkbuf) - 1);
+			if (lr <= 0 || linkbuf[0] != '/')
+				break;
+			linkbuf[lr] = 0;
+			if (!is_linux_sysroot_path(linkbuf))
+				break;
+			size_t llen = (size_t)lr;
+			if (rlen + llen + 1 > bufsz)
+				break;
+			k_memcpy(buf, g_linux_root, rlen);
+			k_memcpy(buf + rlen, linkbuf, llen + 1);
+		}
+	}
 	if (is_strict_linux_sysroot_path(path))
 		return buf;
 	struct dfly_stat st;

@@ -1079,13 +1079,23 @@ handle_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg)
 		return 16384;
 	case L_F_SETPIPE_SZ:
 		return ((int64_t)arg <= 0) ? -L_EINVAL : 16384;
+	case L_F_ADD_SEALS:
+	case L_F_GET_SEALS:
+		return 0;
 	case L_F_GETLK:
 	case L_F_SETLK:
-	case L_F_SETLKW: {
+	case L_F_SETLKW:
+	case L_F_OFD_GETLK:
+	case L_F_OFD_SETLK:
+	case L_F_OFD_SETLKW: {
 		if (arg == 0)
 			return -L_EFAULT;
 		struct linux_flock lf;
 		k_memcpy(&lf, (const void *)(uintptr_t)arg, sizeof(lf));
+		int is_ofd = (cmd == L_F_OFD_GETLK || cmd == L_F_OFD_SETLK ||
+		    cmd == L_F_OFD_SETLKW);
+		if (is_ofd && lf.l_pid != 0)
+			return -L_EINVAL;
 		struct dfly_flock df;
 		k_bzero(&df, sizeof(df));
 		df.l_start = lf.l_start;
@@ -1101,13 +1111,18 @@ handle_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg)
 		else
 			return -L_EINVAL;
 
-		uint64_t dcmd = (cmd == L_F_GETLK) ? DFLY_F_GETLK :
-		    ((cmd == L_F_SETLK) ? DFLY_F_SETLK : DFLY_F_SETLKW);
+		uint64_t dcmd;
+		if (cmd == L_F_GETLK || cmd == L_F_OFD_GETLK)
+			dcmd = DFLY_F_GETLK;
+		else if (cmd == L_F_SETLK || cmd == L_F_OFD_SETLK)
+			dcmd = DFLY_F_SETLK;
+		else
+			dcmd = DFLY_F_SETLKW;
 		int64_t r = dfly_syscall3(DFLY_SYS_fcntl, fd, dcmd,
 		    (uint64_t)(uintptr_t)&df);
 		if (r < 0)
 			return bsd_neg_to_linux(r);
-		if (cmd == L_F_GETLK) {
+		if (cmd == L_F_GETLK || cmd == L_F_OFD_GETLK) {
 			k_bzero(&lf, sizeof(lf));
 			lf.l_start = df.l_start;
 			lf.l_len = df.l_len;

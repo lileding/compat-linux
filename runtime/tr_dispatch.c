@@ -307,6 +307,25 @@ sud_handle_syscall(struct sud_uframe *uf)
 		    uf->rdi, uf->rsi, dflags));
 		break;
 	}
+	case L_SYS_mincore: {
+		if ((uf->rdi & 4095ULL) != 0) {
+			ret = -L_EINVAL;
+			break;
+		}
+		if (uf->rsi == 0) {
+			ret = 0;
+			break;
+		}
+		ret = bsd_neg_to_linux(dfly_syscall3(DFLY_SYS_mincore,
+		    uf->rdi, uf->rsi, uf->rdx));
+		if (ret == 0 && uf->rdx != 0) {
+			uint64_t npages = (uf->rsi + 4095ULL) >> 12;
+			uint8_t *vec = (uint8_t *)(uintptr_t)uf->rdx;
+			for (uint64_t i = 0; i < npages; i++)
+				vec[i] &= 1U;
+		}
+		break;
+	}
 	case L_SYS_madvise:
 		ret = handle_madvise(uf->rdi, uf->rsi, (int32_t)uf->rdx);
 		break;
@@ -1858,7 +1877,6 @@ sud_handle_syscall(struct sud_uframe *uf)
 	 * and obsolete historical syscalls: explicitly return -ENOSYS silently
 	 * while leaving unknown/future numbers to log UNIMPLEMENTED.
 	 */
-	case 27:  /* mincore */
 	case 101: /* ptrace */
 	case 134: /* uselib */
 	case 136: /* ustat */

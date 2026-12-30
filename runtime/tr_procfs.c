@@ -169,9 +169,11 @@ handle_memfd_create(uint64_t name_ptr, uint64_t flags)
 {
 	if (name_ptr == 0)
 		return -L_EFAULT;
-	if (flags & ~(uint64_t)(L_MFD_CLOEXEC | L_MFD_ALLOW_SEALING))
+	uint32_t f32 = (uint32_t)flags;
+	if (f32 & ~(uint32_t)(L_MFD_CLOEXEC | L_MFD_ALLOW_SEALING |
+	    L_MFD_NOEXEC_SEAL | L_MFD_EXEC))
 		return -L_EINVAL;
-	return create_mem_tmpfile("mfd", (flags & L_MFD_CLOEXEC) ? L_O_CLOEXEC : 0);
+	return create_mem_tmpfile("mfd", (f32 & L_MFD_CLOEXEC) ? L_O_CLOEXEC : 0);
 }
 
 static int

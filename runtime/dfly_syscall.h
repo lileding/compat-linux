@@ -77,6 +77,7 @@
 #define DFLY_SYS_symlink	57
 #define DFLY_SYS_umask		60
 #define DFLY_SYS_chroot		61
+#define DFLY_SYS_mincore	78
 #define DFLY_SYS_setgroups	80
 #define DFLY_SYS_fsync		95
 #define DFLY_SYS_fchown		123
@@ -445,6 +446,7 @@ _Static_assert(__builtin_offsetof(struct dfly_kinfo_file, f_file) == 24, "f_file
 
 #define DFLY_SO_DEBUG		0x1
 #define DFLY_SO_ACCEPTCONN	0x2
+#define DFLY_SO_PASSCRED	0x4000
 #define DFLY_SO_REUSEADDR	0x4
 #define DFLY_SO_KEEPALIVE	0x8
 #define DFLY_SO_DONTROUTE	0x10
@@ -486,6 +488,18 @@ _Static_assert(__builtin_offsetof(struct dfly_kinfo_file, f_file) == 24, "f_file
 #define DFLY_MSG_NOSIGNAL	0x400
 #define DFLY_MSG_CMSG_CLOEXEC	0x1000
 #define DFLY_SCM_RIGHTS		1
+#define DFLY_SCM_CREDS		3
+
+struct dfly_cmsgcred {
+	int32_t		cmcred_pid;
+	uint32_t	cmcred_uid;
+	uint32_t	cmcred_euid;
+	uint32_t	cmcred_gid;
+	int16_t		cmcred_ngroups;
+	uint16_t	_pad;
+	uint32_t	cmcred_groups[16];
+};
+_Static_assert(sizeof(struct dfly_cmsgcred) == 84, "dfly_cmsgcred size");
 
 #define DFLY_WNOHANG		1
 #define DFLY_WUNTRACED		2

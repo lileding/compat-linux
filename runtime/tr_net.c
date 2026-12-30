@@ -213,6 +213,7 @@ linux_sockopt_to_dfly(int llevel, int lopt, int *dlevel, int *dopt)
 		case L_SO_SNDTIMEO:
 		case L_SO_SNDTIMEO_NEW: *dopt = DFLY_SO_SNDTIMEO; return 0;
 		case L_SO_ACCEPTCONN:   *dopt = DFLY_SO_ACCEPTCONN; return 0;
+		case L_SO_PASSCRED:     *dopt = DFLY_SO_PASSCRED; return 0;
 		default: return -L_ENOPROTOOPT;
 		}
 	} else if (llevel == L_IPPROTO_TCP) {
@@ -1511,28 +1512,53 @@ handle_sendmsg(uint64_t fd, uint64_t msg_ptr, uint64_t lflags)
 	dm.msg_iovlen = (int32_t)lm.msg_iovlen;
 
 	uint8_t cbuf[1024];
+	uint8_t dcbuf[1536];
 	if (lm.msg_control != NULL && lm.msg_controllen > 0) {
 		if (lm.msg_controllen > sizeof(cbuf))
 			return -L_EINVAL;
 		k_memcpy(cbuf, lm.msg_control, (size_t)lm.msg_controllen);
+		k_bzero(dcbuf, sizeof(dcbuf));
 		size_t pos = 0;
+		size_t dpos = 0;
 		size_t tot = (size_t)lm.msg_controllen;
 		while (pos + sizeof(struct linux_cmsghdr) <= tot) {
 			struct linux_cmsghdr lc;
 			k_memcpy(&lc, cbuf + pos, sizeof(lc));
 			if (lc.cmsg_len < 16 || pos + lc.cmsg_len > tot)
 				return -L_EINVAL;
-			struct dfly_cmsghdr dc;
-			dc.cmsg_len = (uint32_t)lc.cmsg_len;
-			dc.cmsg_level = (lc.cmsg_level == L_SOL_SOCKET) ?
-			    DFLY_SOL_SOCKET : lc.cmsg_level;
-			dc.cmsg_type = lc.cmsg_type;
-			k_bzero(cbuf + pos, 16);
-			k_memcpy(cbuf + pos, &dc, sizeof(dc));
+			if (lc.cmsg_level == L_SOL_SOCKET &&
+			    lc.cmsg_type == L_SCM_CREDENTIALS) {
+				size_t out_len = 16 + sizeof(struct dfly_cmsgcred);
+				size_t out_spc = (out_len + 7U) & ~7U;
+				if (dpos + out_spc > sizeof(dcbuf))
+					return -L_EINVAL;
+				struct dfly_cmsghdr dc;
+				dc.cmsg_len = (uint32_t)out_len;
+				dc.cmsg_level = DFLY_SOL_SOCKET;
+				dc.cmsg_type = DFLY_SCM_CREDS;
+				k_memcpy(dcbuf + dpos, &dc, sizeof(dc));
+				dpos += out_spc;
+			} else {
+				size_t out_len = (size_t)lc.cmsg_len;
+				size_t out_spc = (out_len + 7U) & ~7U;
+				if (dpos + out_spc > sizeof(dcbuf))
+					return -L_EINVAL;
+				struct dfly_cmsghdr dc;
+				dc.cmsg_len = (uint32_t)lc.cmsg_len;
+				dc.cmsg_level = (lc.cmsg_level == L_SOL_SOCKET) ?
+				    DFLY_SOL_SOCKET : lc.cmsg_level;
+				dc.cmsg_type = lc.cmsg_type;
+				k_memcpy(dcbuf + dpos, &dc, sizeof(dc));
+				if (out_len > 16) {
+					k_memcpy(dcbuf + dpos + 16,
+					    cbuf + pos + 16, out_len - 16);
+				}
+				dpos += out_spc;
+			}
 			pos += (size_t)((lc.cmsg_len + 7ULL) & ~7ULL);
 		}
-		dm.msg_control = cbuf;
-		dm.msg_controllen = (uint32_t)lm.msg_controllen;
+		dm.msg_control = dcbuf;
+		dm.msg_controllen = (uint32_t)dpos;
 	}
 
 	return bsd_neg_to_linux(dfly_syscall3(DFLY_SYS_sendmsg, fd,
@@ -1649,8 +1675,7 @@ handle_recvmsg(uint64_t fd, uint64_t msg_ptr, uint64_t lflags)
 	if (lm.msg_control != NULL && lm.msg_controllen > 0) {
 		k_bzero(cbuf, sizeof(cbuf));
 		dm.msg_control = cbuf;
-		dm.msg_controllen = (guest_ctrllen > sizeof(cbuf)) ?
-		    (uint32_t)sizeof(cbuf) : (uint32_t)guest_ctrllen;
+		dm.msg_controllen = (uint32_t)sizeof(cbuf);
 	}
 
 	int64_t r = dfly_syscall3(DFLY_SYS_recvmsg, fd,
@@ -1664,34 +1689,73 @@ handle_recvmsg(uint64_t fd, uint64_t msg_ptr, uint64_t lflags)
 		    lm.msg_name, guest_namelen, &out_len);
 		lm.msg_namelen = out_len;
 	}
-	if (lm.msg_control != NULL) {
+	uint32_t lflags_out = dfly_msgflags_to_linux((uint32_t)dm.msg_flags);
+	if (lm.msg_control != NULL && guest_ctrllen > 0) {
+		uint8_t lcbuf[1024];
+		k_bzero(lcbuf, sizeof(lcbuf));
 		size_t tot = (size_t)dm.msg_controllen;
 		size_t pos = 0;
+		size_t lpos = 0;
 		while (pos + 16 <= tot) {
 			struct dfly_cmsghdr dc;
 			k_memcpy(&dc, cbuf + pos, sizeof(dc));
 			if (dc.cmsg_len < 16 || pos + dc.cmsg_len > tot)
 				break;
-			struct linux_cmsghdr lc;
-			lc.cmsg_len = (uint64_t)dc.cmsg_len;
-			lc.cmsg_level = (dc.cmsg_level == DFLY_SOL_SOCKET) ?
-			    L_SOL_SOCKET : dc.cmsg_level;
-			lc.cmsg_type = dc.cmsg_type;
-			k_memcpy(cbuf + pos, &lc, sizeof(lc));
+			if (dc.cmsg_level == DFLY_SOL_SOCKET &&
+			    dc.cmsg_type == DFLY_SCM_CREDS &&
+			    dc.cmsg_len >= 16 + 16) {
+				struct dfly_cmsgcred cr;
+				k_bzero(&cr, sizeof(cr));
+				size_t copy_cr = (dc.cmsg_len - 16 < sizeof(cr)) ?
+				    (dc.cmsg_len - 16) : sizeof(cr);
+				k_memcpy(&cr, cbuf + pos + 16, copy_cr);
+				struct linux_ucred lu;
+				lu.pid = cr.cmcred_pid;
+				lu.uid = (g_fake_root && cr.cmcred_euid == g_host_uid) ?
+				    0 : cr.cmcred_euid;
+				lu.gid = (g_fake_root && cr.cmcred_gid == g_host_gid) ?
+				    0 : cr.cmcred_gid;
+				size_t out_len = 16 + sizeof(lu);
+				size_t out_spc = (out_len + 7U) & ~7U;
+				if (lpos + out_spc > sizeof(lcbuf))
+					break;
+				struct linux_cmsghdr lc;
+				lc.cmsg_len = (uint64_t)out_len;
+				lc.cmsg_level = L_SOL_SOCKET;
+				lc.cmsg_type = L_SCM_CREDENTIALS;
+				k_memcpy(lcbuf + lpos, &lc, sizeof(lc));
+				k_memcpy(lcbuf + lpos + 16, &lu, sizeof(lu));
+				lpos += out_spc;
+			} else {
+				size_t out_len = (size_t)dc.cmsg_len;
+				size_t out_spc = (out_len + 7U) & ~7U;
+				if (lpos + out_spc > sizeof(lcbuf))
+					break;
+				struct linux_cmsghdr lc;
+				lc.cmsg_len = (uint64_t)dc.cmsg_len;
+				lc.cmsg_level = (dc.cmsg_level == DFLY_SOL_SOCKET) ?
+				    L_SOL_SOCKET : dc.cmsg_level;
+				lc.cmsg_type = dc.cmsg_type;
+				k_memcpy(lcbuf + lpos, &lc, sizeof(lc));
+				if (out_len > 16) {
+					k_memcpy(lcbuf + lpos + 16,
+					    cbuf + pos + 16, out_len - 16);
+				}
+				lpos += out_spc;
+			}
 			pos += (size_t)((dc.cmsg_len + 7U) & ~7U);
 		}
-		size_t out_tot = (pos > tot) ? pos : tot;
-		if (out_tot > guest_ctrllen)
-			out_tot = (size_t)guest_ctrllen;
-		if (out_tot > sizeof(cbuf))
-			out_tot = sizeof(cbuf);
+		if (lpos > guest_ctrllen)
+			lflags_out |= L_MSG_CTRUNC;
+		size_t out_tot = (lpos > guest_ctrllen) ?
+		    (size_t)guest_ctrllen : lpos;
 		if (out_tot > 0)
-			k_memcpy(lm.msg_control, cbuf, out_tot);
+			k_memcpy(lm.msg_control, lcbuf, out_tot);
 		lm.msg_controllen = (uint64_t)out_tot;
 	} else {
 		lm.msg_controllen = 0;
 	}
-	lm.msg_flags = (int32_t)dfly_msgflags_to_linux((uint32_t)dm.msg_flags);
+	lm.msg_flags = (int32_t)lflags_out;
 	k_memcpy((void *)(uintptr_t)msg_ptr, &lm, sizeof(lm));
 	return r;
 }

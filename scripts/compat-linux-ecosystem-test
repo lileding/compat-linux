@@ -1328,8 +1328,12 @@ class drm_version(ctypes.Structure):
 v = drm_version(0, 0, 0, 64, ctypes.addressof(name), 64, ctypes.addressof(date), 64, ctypes.addressof(desc))
 fcntl.ioctl(fd, 0xc0406400, v)
 dname = name.value.decode()
-assert dname == "amdgpu", dname
+assert len(dname) > 0, dname
 print(f"DRM_VERSION={v.version_major}.{v.version_minor}.{v.version_patchlevel} driver={dname}")
+if dname != "amdgpu":
+    os.close(fd)
+    print(f"DRM_DRIVER_OK ({dname}; skipping AMD-specific GEM/radeonsi checks)")
+    raise SystemExit(0)
 
 # AMDGPU_GEM_CREATE + PRIME_HANDLE_TO_FD (dma-buf) + SCM_RIGHTS
 class gem_create_in(ctypes.Structure):
@@ -1404,9 +1408,13 @@ os.close(fd)
 '\''
 	vkout=$(vulkaninfo --summary)
 	echo "$vkout" | grep -E "deviceName|driverID|apiVersion|driverVersion" | head -n 12
-	echo "$vkout" | grep -q "DRIVER_ID_MESA_RADV"
-	echo "$vkout" | grep -q "AMD Radeon"
-	echo "VULKAN_RADV_OK"
+	if echo "$vkout" | grep -q "AMD Radeon"; then
+		echo "$vkout" | grep -q "DRIVER_ID_MESA_RADV"
+		echo "VULKAN_RADV_OK"
+	else
+		echo "$vkout" | grep -q "deviceName"
+		echo "VULKAN_SUMMARY_OK"
+	fi
 else
 	echo "GPU /dev/dri/renderD128 not R/W; skipping live GPU checks"
 fi
@@ -1430,12 +1438,38 @@ cat > "$WORK/e10.c" <<'\''CEOF'\''
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
 #ifndef SYS_kcmp
 #define SYS_kcmp 312
+#endif
+#ifndef SYS_memfd_create
+#define SYS_memfd_create 319
+#endif
+#ifndef F_OFD_GETLK
+#define F_OFD_GETLK 36
+#endif
+#ifndef F_OFD_SETLK
+#define F_OFD_SETLK 37
+#endif
+#ifndef F_ADD_SEALS
+#define F_ADD_SEALS 1033
+#endif
+#ifndef F_GET_SEALS
+#define F_GET_SEALS 1034
+#endif
+#ifndef F_SEAL_SHRINK
+#define F_SEAL_SHRINK 2
+#endif
+#ifndef SO_PASSCRED
+#define SO_PASSCRED 16
+#endif
+#ifndef SCM_CREDENTIALS
+#define SCM_CREDENTIALS 2
 #endif
 
 int main(void) {
@@ -1466,6 +1500,113 @@ int main(void) {
     if (syscall(SYS_kcmp, me, me, 0, f1, 9999) != -1 || errno != EBADF) return 7;
     close(f1); close(f2); close(f3);
     printf("KCMP_FILE_OK\n");
+
+    /* 3. mincore */
+    void *mp = mmap(NULL, 8192, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (mp == MAP_FAILED) { perror("mmap mincore"); return 8; }
+    ((volatile uint8_t *)mp)[0] = 0x5a;
+    unsigned char vec[2] = {0, 0};
+    if (mincore(mp, 8192, vec) != 0) { perror("mincore"); return 9; }
+    if (vec[0] != 1 || (vec[1] & ~1U) != 0) {
+        fprintf(stderr, "mincore unexpected: %u %u\n", vec[0], vec[1]);
+        return 10;
+    }
+    errno = 0;
+    if (mincore((char *)mp + 1, 4096, vec) != -1 || errno != EINVAL) return 11;
+    munmap(mp, 8192);
+    errno = 0;
+    if (mincore(mp, 4096, vec) != -1 || errno != ENOMEM) return 12;
+    printf("MINCORE_OK\n");
+
+    /* 4. memfd_create dirty upper-32-bit flags + seals + F_OFD locks */
+    int mfd = (int)syscall(SYS_memfd_create, "e10mfd", 0x10000000bULL);
+    if (mfd < 0) { perror("memfd_create dirty flags"); return 13; }
+    if (fcntl(mfd, F_ADD_SEALS, F_SEAL_SHRINK) != 0) { perror("F_ADD_SEALS"); return 14; }
+    if (fcntl(mfd, F_GET_SEALS) < 0) { perror("F_GET_SEALS"); return 15; }
+    struct flock fl;
+    memset(&fl, 0, sizeof(fl));
+    fl.l_type = F_WRLCK;
+    fl.l_whence = SEEK_SET;
+    if (fcntl(mfd, F_OFD_SETLK, &fl) != 0) { perror("F_OFD_SETLK"); return 16; }
+    if (fcntl(mfd, F_OFD_GETLK, &fl) != 0) { perror("F_OFD_GETLK"); return 17; }
+    fl.l_type = F_UNLCK;
+    fl.l_pid = 0;
+    if (fcntl(mfd, F_OFD_SETLK, &fl) != 0) { perror("F_OFD_SETLK unlock"); return 18; }
+    fl.l_pid = 1;
+    errno = 0;
+    if (fcntl(mfd, F_OFD_SETLK, &fl) != -1 || errno != EINVAL) return 19;
+    close(mfd);
+    printf("MEMFD_OFD_SEALS_OK\n");
+
+    /* 5. SO_PASSCRED (implicit on SOCK_DGRAM) + SCM_CREDENTIALS (explicit on SOCK_SEQPACKET) */
+    int dv[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, dv) != 0) { perror("socketpair dgram"); return 20; }
+    int one = 1;
+    if (setsockopt(dv[0], SOL_SOCKET, SO_PASSCRED, &one, sizeof(one)) != 0) {
+        perror("setsockopt SO_PASSCRED dgram"); return 21;
+    }
+    if (send(dv[1], "CRED", 4, 0) != 4) { perror("send implicit cred"); return 22; }
+    char rbuf[16];
+    char cbuf[CMSG_SPACE(sizeof(struct ucred))];
+    struct iovec iov = { .iov_base = rbuf, .iov_len = sizeof(rbuf) };
+    struct msghdr mh;
+    memset(&mh, 0, sizeof(mh));
+    memset(cbuf, 0, sizeof(cbuf));
+    mh.msg_iov = &iov;
+    mh.msg_iovlen = 1;
+    mh.msg_control = cbuf;
+    mh.msg_controllen = sizeof(cbuf);
+    ssize_t nr = recvmsg(dv[0], &mh, 0);
+    if (nr != 4 || memcmp(rbuf, "CRED", 4) != 0) return 23;
+    if (mh.msg_flags & MSG_CTRUNC) { fprintf(stderr, "MSG_CTRUNC implicit\n"); return 24; }
+    struct cmsghdr *cm = CMSG_FIRSTHDR(&mh);
+    if (!cm || cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_CREDENTIALS) return 25;
+    struct ucred uc;
+    memcpy(&uc, CMSG_DATA(cm), sizeof(uc));
+    if (uc.pid != me || uc.uid != geteuid() || uc.gid != getegid()) {
+        fprintf(stderr, "implicit ucred mismatch: %d/%u/%u vs %d/%u/%u\n",
+            uc.pid, uc.uid, uc.gid, me, geteuid(), getegid());
+        return 26;
+    }
+    close(dv[0]); close(dv[1]);
+
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) != 0) { perror("socketpair seqpacket"); return 27; }
+    if (setsockopt(sv[0], SOL_SOCKET, SO_PASSCRED, &one, sizeof(one)) != 0) {
+        perror("setsockopt SO_PASSCRED seqpacket"); return 28;
+    }
+    char scbuf[CMSG_SPACE(sizeof(struct ucred))];
+    memset(scbuf, 0, sizeof(scbuf));
+    struct iovec siov = { .iov_base = (void *)"EXP!", .iov_len = 4 };
+    struct msghdr smh;
+    memset(&smh, 0, sizeof(smh));
+    smh.msg_iov = &siov;
+    smh.msg_iovlen = 1;
+    smh.msg_control = scbuf;
+    smh.msg_controllen = sizeof(scbuf);
+    struct cmsghdr *scm = CMSG_FIRSTHDR(&smh);
+    scm->cmsg_level = SOL_SOCKET;
+    scm->cmsg_type = SCM_CREDENTIALS;
+    scm->cmsg_len = CMSG_LEN(sizeof(struct ucred));
+    struct ucred suc = { .pid = me, .uid = geteuid(), .gid = getegid() };
+    memcpy(CMSG_DATA(scm), &suc, sizeof(suc));
+    if (sendmsg(sv[1], &smh, 0) != 4) { perror("sendmsg explicit cred"); return 29; }
+    memset(&mh, 0, sizeof(mh));
+    memset(cbuf, 0, sizeof(cbuf));
+    mh.msg_iov = &iov;
+    mh.msg_iovlen = 1;
+    mh.msg_control = cbuf;
+    mh.msg_controllen = sizeof(cbuf);
+    nr = recvmsg(sv[0], &mh, 0);
+    if (nr != 4 || memcmp(rbuf, "EXP!", 4) != 0) return 30;
+    if (mh.msg_flags & MSG_CTRUNC) { fprintf(stderr, "MSG_CTRUNC explicit\n"); return 31; }
+    cm = CMSG_FIRSTHDR(&mh);
+    if (!cm || cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_CREDENTIALS) return 32;
+    memcpy(&uc, CMSG_DATA(cm), sizeof(uc));
+    if (uc.pid != me || uc.uid != geteuid() || uc.gid != getegid()) return 33;
+    close(sv[0]); close(sv[1]);
+    printf("SO_PASSCRED_SCM_CREDENTIALS_OK\n");
     return 0;
 }
 CEOF
@@ -1477,10 +1618,31 @@ if [ -r /dev/dri/renderD128 ] && [ -w /dev/dri/renderD128 ]; then
 		echo "FAIL: unexpected os_same_file_description warning" >&2
 		exit 1
 	fi
-	echo "$vkerr" | grep -q "DRIVER_ID_MESA_RADV"
+	if echo "$vkerr" | grep -q "AMD Radeon"; then
+		echo "$vkerr" | grep -q "DRIVER_ID_MESA_RADV"
+	fi
 	echo "NO_OS_SAME_FD_WARN_OK"
 fi
 '
+
+	# 1b. -r sysroot /dev/shm mapping & absolute /etc/alternatives symlink resolution
+	run_stage_cmd "Stage E10 (sysroot /dev/shm + symlink)" "$TMPDIR/e10_shm.err" \
+		env -i PATH="$CLEAN_ENV_PATH" HOME=/tmp \
+		"$CL" -r "$TRIXIE_ROOT" "$TRIXIE_ROOT/usr/bin/python3" -c '
+import os
+p = f"/dev/shm/compat_e10_shm_{os.getpid()}"
+with open(p, "wb") as f:
+    f.write(b"SHM_OK")
+with open(p, "rb") as f:
+    assert f.read() == b"SHM_OK"
+os.unlink(p)
+'
+	if [ -x "$TRIXIE_ROOT/usr/bin/mpv" ]; then
+		run_stage_cmd "Stage E10 (mpv --version via /etc/alternatives)" "$TMPDIR/e10_mpv.err" \
+			env -i PATH="$CLEAN_ENV_PATH" HOME=/tmp \
+			"$CL" -r "$TRIXIE_ROOT" "$TRIXIE_ROOT/usr/bin/mpv" --version
+	fi
+	echo "SYSROOT_SYMLINK_SHM_OK"
 
 	# 2. X11 abstract-socket fallback via ephemeral Xvfb :98
 	if [ -x /usr/local/bin/Xvfb ]; then

@@ -32,6 +32,7 @@
 #define L_SYS_sched_yield	24
 #define L_SYS_mremap		25
 #define L_SYS_msync		26
+#define L_SYS_mincore		27
 #define L_SYS_madvise		28
 #define L_SYS_shmget		29
 #define L_SYS_shmat		30
@@ -412,6 +413,8 @@ _Static_assert(sizeof(struct linux_statx) == 256, "linux_statx size");
 
 #define L_MFD_CLOEXEC		1
 #define L_MFD_ALLOW_SEALING	2
+#define L_MFD_NOEXEC_SEAL	8
+#define L_MFD_EXEC		16
 
 struct linux_iovec {
 	void		*iov_base;
@@ -515,6 +518,11 @@ struct linux_clone_args {
 #define L_F_GETLK		5
 #define L_F_SETLK		6
 #define L_F_SETLKW		7
+#define L_F_OFD_GETLK		36
+#define L_F_OFD_SETLK		37
+#define L_F_OFD_SETLKW		38
+#define L_F_ADD_SEALS		1033
+#define L_F_GET_SEALS		1034
 #define L_F_RDLCK		0
 #define L_F_WRLCK		1
 #define L_F_UNLCK		2
@@ -623,6 +631,7 @@ struct dfly_fiodname_args {
 #define L_SO_LINGER		13
 #define L_SO_REUSEPORT		15
 #define L_SO_RCVLOWAT		18
+#define L_SO_PASSCRED		16
 #define L_SO_SNDLOWAT		19
 #define L_SO_RCVTIMEO		20
 #define L_SO_SNDTIMEO		21
@@ -653,6 +662,13 @@ struct dfly_fiodname_args {
 #define L_MSG_NOSIGNAL		0x4000
 #define L_MSG_CMSG_CLOEXEC	0x40000000U
 #define L_SCM_RIGHTS		1
+#define L_SCM_CREDENTIALS	2
+
+struct linux_ucred {
+	int32_t		pid;
+	uint32_t	uid;
+	uint32_t	gid;
+};
 
 #define L_WNOHANG		1
 #define L_WUNTRACED		2
